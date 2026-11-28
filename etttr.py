@@ -33,7 +33,7 @@ from datetime import date, datetime, timedelta, time, timezone
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
-from functools import lru_cache
+from functools import lru_cache, partial
 from pathlib import Path
 from time import monotonic, perf_counter, sleep
 from zoneinfo import ZoneInfo
@@ -3792,18 +3792,42 @@ FUND_SEA_POINTS = {"France": ((49.9, 0.2), (48.85, -2.55), (47.15, -2.6)),
 # missed 8.6% a day ahead against 9.3% from points spread evenly, and solar with the parks added 6.9% against 8.5%.
 FUND_WIND_POINTS = {"Germany-Luxembourg": ((49.30, 9.41), (48.82, 8.52), (52.18, 7.38), (53.59, 8.11), (54.68, 9.17), (48.32, 8.19), (51.87, 7.15),
                                            (51.85, 7.00), (50.07, 6.08), (53.73, 13.34), (53.38, 13.95), (52.12, 12.58), (54.65, 8.88)),
-                    "France": ((44.16, 2.83), (48.38, 5.34), (49.64, 3.86), (48.89, 4.19), (49.98, 0.45))}
+                    # France's last 7 cover the big wind regions the first 5 missed: Somme, Pas-de-Calais, Beauce, Aude, Brittany,
+                    # Vendee and Charente. Chosen once from where the fleet stands, not tuned: French wind from the weather as it
+                    # turned out missed 10.5% over the 180 days to 21 Nov 2026 instead of 15.9%, and 9.4% over the year instead of 13.6%.
+                    "France": ((44.16, 2.83), (48.38, 5.34), (49.64, 3.86), (48.89, 4.19), (49.98, 0.45),
+                               (49.95, 2.00), (50.45, 2.40), (48.30, 1.50), (43.15, 2.90), (48.30, -2.80), (46.60, -0.60), (46.00, 0.30))}
 FUND_SOLAR_POINTS = {"Germany-Luxembourg": ((48.12, 9.12), (48.82, 10.07), (48.54, 10.42), (47.68, 10.39), (48.70, 12.38), (54.63, 9.35), (51.52, 6.92),
                                             (51.55, 6.93), (50.53, 6.57), (50.04, 8.56), (49.79, 6.05), (52.65, 13.69), (53.53, 11.66), (52.64, 14.19), (49.71, 9.47)),
                      "France": ((49.59, 3.70), (48.79, 5.98), (44.06, -0.01))}
-FUND_WEATHER_VERSION = 2       # past weather kept under an older set of points is fetched again
+# Past weather kept under an older set of points is fetched again, zone by zone: France moved to 3 with its 7 new wind points.
+FUND_WEATHER_VERSIONS = {"France": 3, "Germany-Luxembourg": 2}
 FUND_HISTORY_DAYS = 560        # days of output, demand and weather the power models learn from: demand gains from a second summer
 GAS_DEMAND_HISTORY_DAYS = 760  # two winters, so heating is learnt from more than one
 FUND_OUTLOOK_DAYS = 15
 FUND_TEST_DAYS = 180
 FUND_REFIT_EVERY = 7
 FUND_MIN_TRAIN = 90
-FUND_HORIZONS = (1, 3, 7, 14)
+# Leads the power outlook is tested at. Lead h is the day h after the last complete one, forecast that morning with the
+# weather run made then, h - 1 days before the day (Open-Meteo keeps runs up to 7 days before, so 8 is the longest tested).
+FUND_HORIZONS = (1, 2, 3, 5, 8)
+FUND_PREVIOUS_RUNS = (1, 2, 4, 7)          # runs fetched, by days before the day: lead 1 and 2 use 1 (the same morning's isn't kept), 3 uses 2, 5 uses 4, 8 uses 7
+FUND_PREVIOUS_DAYS = FUND_TEST_DAYS + 12   # past forecasts kept: the tested days and the few before them that heating looks back on
+FUND_HONEST_MIN_DAYS = 60                  # tested days with past forecasts needed before the test and ranges use them
+# Series pulled toward their last 28 days' average, by a weight per lead fitted on past forecasts: a forecast's wind is less sure
+# than the wind that happened, so the response the models learnt from the latter is too strong far out. Tested on French data
+# (180 days to 21 Nov 2026) and German (Nov 2025 to May 2026), residual load 8 days ahead missed 7.7% instead of 8.2% in France
+# and 21.6% instead of 23.4% in Germany. Demand and solar got worse, so they aren't pulled.
+FUND_PULLED = ("wind", "gas")
+LEAD_GROUPS = (1, 3, 7, 14)                # lead groups for German gas demand's ranges and for scoring saved outlooks
+
+
+def fund_weather_versions(metadata: Optional[dict]) -> dict:
+    """The set of points each zone's kept weather was fetched under. Weather kept before this was per zone has one for all."""
+    metadata = metadata or {}
+    if isinstance(metadata.get("versions"), dict):
+        return dict(metadata["versions"])
+    return {zone: metadata.get("version") for zone in FUND_WEATHER_VERSIONS}
 FUND_RANGE = (0.1, 0.9)
 FUND_NUCLEAR_MIN_MW = 500.0
 FUND_MIN_MEMBERS = 5
@@ -4039,10 +4063,11 @@ def _fund_fit(features: np.ndarray, target: np.ndarray, rows: np.ndarray, as_of:
 
 
 def _fund_walk(features: np.ndarray, target: np.ndarray, first: int, train: int, half_life: float,
-               apply: Optional[np.ndarray] = None, bounds: Optional[dict] = None) -> tuple[np.ndarray, Optional[np.ndarray]]:
+               apply: Optional[np.ndarray] = None, bounds: Optional[dict] = None, lag: int = 1) -> tuple[np.ndarray, Optional[np.ndarray]]:
     """Estimate each row from `first` on from a fit on earlier rows only, refitted every FUND_REFIT_EVERY rows.
 
     apply holds other values of the same inputs to estimate with, such as forecasts in place of what happened.
+    lag: the fit for row i ends at row i - lag, so a forecast made lag days ahead learns only from days then known.
     Also returns the fit on everything known, which is the one used for the days ahead."""
     X = np.column_stack([np.ones(len(target)), features])
     A = X if apply is None else np.column_stack([np.ones(len(target)), apply])
@@ -4052,9 +4077,9 @@ def _fund_walk(features: np.ndarray, target: np.ndarray, first: int, train: int,
     out, beta = np.full(len(target), np.nan), None
     for step, i in enumerate(range(max(first, 0), len(target))):
         if beta is None or step % FUND_REFIT_EVERY == 0:
-            rows = np.arange(max(0, i - train), i)
+            rows = np.arange(max(0, i - train - lag + 1), i - lag + 1)
             rows = rows[usable[rows]]
-            beta = _fund_fit(X, target, rows, i, half_life, bounds) if len(rows) >= FUND_MIN_TRAIN else None
+            beta = _fund_fit(X, target, rows, i - lag + 1, half_life, bounds) if len(rows) >= FUND_MIN_TRAIN else None
         if beta is not None and not np.isnan(A[i]).any():
             out[i] = A[i] @ beta
     known = np.flatnonzero(usable)
@@ -4095,8 +4120,8 @@ def _hinges(values, knots: Sequence[float]) -> np.ndarray:
     return np.column_stack([values] + [np.clip(values - knot / 1000.0, 0.0, None) for knot in knots])
 
 
-def _bucket(lead: int) -> int:
-    return next((h for h in FUND_HORIZONS if h >= lead), FUND_HORIZONS[-1])
+def _bucket(lead: int, leads: Sequence[int] = FUND_HORIZONS) -> int:
+    return next((h for h in leads if h >= lead), leads[-1])
 
 
 def _range_from(central: float, errors: np.ndarray, deviations: Optional[np.ndarray] = None) -> tuple[float, float]:
@@ -4174,13 +4199,47 @@ def _combine_walk(actual: pd.Series, operator: pd.Series, model: pd.Series, firs
     return pd.Series(out, index=actual.index), final
 
 
-def power_fundamentals(zone: str, table: pd.DataFrame, weather: pd.DataFrame, ensemble: Optional[pd.DataFrame] = None,
-                       nuclear_shift_mw: float = 0.0, holidays: Optional[pd.DataFrame] = None, outages: Optional[pd.DataFrame] = None) -> dict:
-    """Demand, wind, solar, residual load and gas-fired output: tested by lead time, then projected as far as the weather forecast goes.
+def forecast_weather_design(calendar: pd.DataFrame, weather: pd.DataFrame, previous: Optional[pd.DataFrame], lead: int) -> Optional[pd.DataFrame]:
+    """What the models were given for each day as a forecast `lead` days after the last complete day: the zone's weather from
+    the run made that morning, lead - 1 days before the day (the nearest older run kept where that one isn't), and heating's
+    three-day temperature as known that morning, with the days already over as they turned out. None without past forecasts."""
+    if previous is None or previous.empty or "back" not in previous.columns:
+        return None
+    days, fields = calendar.index, ["temperature", "wind_land", "wind_sea", "solar"]
+    runs = {int(back): part.assign(date=pd.to_datetime(part["date"])).drop_duplicates("date", keep="last").set_index("date").reindex(days)
+            .reindex(columns=fields).astype(float) for back, part in previous.groupby("back")}
 
-    Residual load is demand minus wind and solar, the part other plants must cover. Tests use the weather as it
-    turned out, so past the first day they show the models' own error, not the weather forecast's. The spread
-    across weather scenarios adds that part to the ranges for the days ahead."""
+    def run(back: int) -> pd.DataFrame:
+        if back < 0:
+            return weather.reindex(days).reindex(columns=fields)
+        kept = [k for k in sorted(runs) if k >= max(back, 1)]
+        return runs[kept[0] if kept else max(runs)]
+
+    design = with_weather(calendar, run(lead - 1))
+    same_day = run(lead - 1)["temperature"].to_numpy(float)
+    blend = np.zeros(len(days))
+    for lag, weight in enumerate((6, 3, 1)):
+        earlier = run(lead - 1 - lag)["temperature"].shift(lag).to_numpy(float)
+        blend += weight * np.where(np.isnan(earlier), same_day, earlier)
+    blend /= 10.0
+    design["hdd"] = np.where(np.isnan(blend), np.nan, np.maximum(15.5 - blend, 0.0))
+    design["cdd"] = np.where(np.isnan(blend), np.nan, np.maximum(blend - 20.0, 0.0))
+    design["sat_hdd"], design["sun_hdd"] = design["sat"] * design["hdd"], design["sun"] * design["hdd"]
+    return design
+
+
+def power_fundamentals(zone: str, table: pd.DataFrame, weather: pd.DataFrame, ensemble: Optional[pd.DataFrame] = None,
+                       nuclear_shift_mw: float = 0.0, holidays: Optional[pd.DataFrame] = None, outages: Optional[pd.DataFrame] = None,
+                       previous: Optional[pd.DataFrame] = None) -> dict:
+    """Demand, wind, solar, residual load and gas-fired output: tested by lead time, then projected as far as the weather scenarios go.
+
+    Residual load is demand minus wind and solar, the part other plants must cover. The models learn from the weather as
+    the forecast models first saw it. With past forecasts held (previous), each tested day is estimated from the weather
+    run made the morning the forecast would have been made, so the test includes the weather forecast's error; without
+    them, from the weather as it turned out, which past the first day shows only the models' own error.
+    Then, as tested: the last known day's miss is carried into the next days (it fades by its day-to-day correlation),
+    wind and gas-fired output are pulled toward their last four weeks' average by a weight per lead fitted on past
+    forecasts, and the ranges cover the wider of the past forecasts' misses and the weather scenarios' spread."""
     needed = FUND_MIN_TRAIN + 30
     if table is None or table.empty or table[["load", "wind", "solar"]].dropna().shape[0] < needed:
         held = 0 if table is None or table.empty else table[["load", "wind", "solar"]].dropna().shape[0]
@@ -4197,19 +4256,36 @@ def power_fundamentals(zone: str, table: pd.DataFrame, weather: pd.DataFrame, en
     tested = pd.Series((np.arange(len(days)) >= first) & (np.arange(len(days)) <= last), index=days)
     has_sea = design["wind_sea"].notna().sum() >= needed
     inputs = {"wind": ["wind_land"] + (["wind_sea"] if has_sea else []), "solar": list(FUND_SOLAR_COLUMNS), "load": list(FUND_LOAD_COLUMNS)}
-    raw, beta, level, estimates = {}, {}, {}, {h: {} for h in FUND_HORIZONS}
+    designs = {h: forecast_weather_design(design, weather, previous, h) for h in FUND_HORIZONS} if previous is not None else {}
+    # turned_out: each lead estimated from the weather as it turned out; estimates: from the weather as forecast that morning.
+    # The first is walked from a year before the tested days, so the misses carried forward have a history to fade by.
+    warm = max(first - 365, 0)
+    raw, beta, level, estimates, turned_out = {}, {}, {}, {h: {} for h in FUND_HORIZONS}, {h: {} for h in FUND_HORIZONS}
     for name, columns in inputs.items():
         train, half_life, fix_days, limits = FUND_MODELS[name]
-        walked, beta[name] = _fund_walk(design[columns].to_numpy(float), data[name].to_numpy(float), first, train, half_life)
+        X, y = design[columns].to_numpy(float), data[name].to_numpy(float)
+        walked, beta[name] = _fund_walk(X, y, warm, train, half_life)
         if beta[name] is None:
             return {"ready": False, "reason": f"Too few days with both weather and {FUND_LABELS[name].lower()} to fit the models for {zone} yet."}
         raw[name] = pd.Series(walked, index=days).clip(lower=0.0)
         level[name] = _level(raw[name], data[name], fix_days, limits)
         for h in FUND_HORIZONS:
-            estimates[h][name] = raw[name] * level[name].shift(h).fillna(1.0)
+            as_known = level[name].shift(h).fillna(1.0)
+            turned_out[h][name] = raw[name] * as_known
+            if designs.get(h) is not None:
+                applied, _ = _fund_walk(X, y, first, train, half_life, apply=designs[h][columns].to_numpy(float), lag=h)
+                estimates[h][name] = pd.Series(applied, index=days).clip(lower=0.0) * as_known
+    honest_rows = tested.copy()
+    for h in FUND_HORIZONS:
+        for name in inputs:
+            honest_rows &= estimates[h][name].notna() if name in estimates[h] else False
+    honest = bool(designs) and int(honest_rows.sum()) >= FUND_HONEST_MIN_DAYS
+    if not honest:
+        estimates = {h: dict(turned_out[h]) for h in FUND_HORIZONS}
     data["residual"] = data["load"] - data["wind"] - data["solar"]
     for h in FUND_HORIZONS:
-        estimates[h]["residual"] = estimates[h]["load"] - estimates[h]["wind"] - estimates[h]["solar"]
+        for est in (estimates[h], turned_out[h]):
+            est["residual"] = est["load"] - est["wind"] - est["solar"]
     has_nuclear = float(data["nuclear"].iloc[max(0, last - 29):last + 1].mean()) > FUND_NUCLEAR_MIN_MW if data["nuclear"].notna().any() else False
     nuclear = data["nuclear"].fillna(0.0) if has_nuclear else pd.Series(0.0, index=days)
     nuclear_known = nuclear.rolling(7, min_periods=3).mean()
@@ -4218,20 +4294,53 @@ def power_fundamentals(zone: str, table: pd.DataFrame, weather: pd.DataFrame, en
     # Gas-fired output follows the gap left after wind, solar and nuclear, with more of it in cold weather,
     # when plants that also supply heat must run, and less at weekends.
     gas_ready = data["gas"].notna().sum() >= needed
-    gas_inputs = lambda gap_values: np.column_stack([_hinges(gap_values, knots), design[["hdd", "sat", "sun"]].to_numpy(float)])
+    gas_inputs = lambda gap_values, frame=design: np.column_stack([_hinges(gap_values, knots), frame[["hdd", "sat", "sun"]].to_numpy(float)])
     if gas_ready:
         before = gap.iloc[:first].dropna()
         knots = tuple(float(v) for v in np.quantile(before if len(before) >= 30 else gap.dropna(), [0.25, 0.5, 0.75]))
         train, half_life, fix_days, limits = FUND_MODELS["gas"]
         gas_actual, fitted = data["gas"].to_numpy(float), gas_inputs(gap.to_numpy(float))
-        walked, beta["gas"] = _fund_walk(fitted, gas_actual, first, train, half_life)
+        walked, beta["gas"] = _fund_walk(fitted, gas_actual, warm, train, half_life)
         gas_ready = beta["gas"] is not None
     if gas_ready:
         level["gas"] = _level(pd.Series(walked, index=days).clip(lower=0.0), data["gas"], fix_days, limits)
         for h in FUND_HORIZONS:
-            gap_then = estimates[h]["residual"] - nuclear_known.shift(h).fillna(nuclear)
-            chained, _ = _fund_walk(fitted, gas_actual, first, train, half_life, apply=gas_inputs(gap_then.to_numpy(float)))
-            estimates[h]["gas"] = pd.Series(chained, index=days).clip(lower=0.0) * level["gas"].shift(h).fillna(1.0)
+            for est, frame, start, lag in ((estimates[h], designs[h] if honest else design, first, h if honest else 1), (turned_out[h], design, warm, 1)):
+                gap_then = est["residual"] - nuclear_known.shift(h).fillna(nuclear)
+                chained, _ = _fund_walk(fitted, gas_actual, start, train, half_life, apply=gas_inputs(gap_then.to_numpy(float), frame), lag=lag)
+                est["gas"] = pd.Series(chained, index=days).clip(lower=0.0) * level["gas"].shift(h).fillna(1.0)
+
+    # The last known day's miss tells the next days something: a plant off, a cold the weather data missed. It is carried
+    # forward, fading by phi^lead, phi being the misses' day-to-day correlation over the last year (as gas demand does).
+    # Tested on the same days, a day ahead it took French residual load from 5.2% to 3.8% and German gas-fired output
+    # from 13.3% to 9.9%; from three days on it changes little.
+    carried = ["load", "wind", "solar"] + (["gas"] if gas_ready else [])
+    day_miss, phi = {}, {}
+    for name in carried:
+        day_miss[name] = data[name] - turned_out[1][name]
+        phi[name] = day_miss[name].rolling(365, min_periods=60).corr(day_miss[name].shift(1)).clip(0.0, 0.95)
+        for h in FUND_HORIZONS:
+            estimates[h][name] = (estimates[h][name] + phi[name].shift(h).fillna(0.0) ** h * day_miss[name].shift(h).fillna(0.0)).clip(lower=0.0)
+    # Far out, wind and gas-fired output are pulled toward their last four weeks' average, each lead by a weight fitted on the
+    # past forecasts known by then (none before FUND_HONEST_MIN_DAYS of them): only with past forecasts, since with the weather
+    # as it turned out the fit would see no reason to pull.
+    pull = {}
+    if honest:
+        for name in [n for n in FUND_PULLED if n in carried]:
+            average, pull[name] = data[name].rolling(28, min_periods=20).mean(), {}
+            for h in FUND_HORIZONS:
+                then = average.shift(h)
+                x, y = estimates[h][name] - then, data[name] - then
+                ok = honest_rows & x.notna() & y.notna()
+                num = (x * y).where(ok, 0.0).cumsum().shift(h)
+                den = (x * x).where(ok, 0.0).cumsum().shift(h)
+                count = ok.astype(float).cumsum().shift(h)
+                weight = (num / den.where(den > 0)).clip(0.0, 1.0).where(count >= FUND_HONEST_MIN_DAYS).fillna(1.0)
+                estimates[h][name] = (then + weight * (estimates[h][name] - then)).where(then.notna(), estimates[h][name]).clip(lower=0.0)
+                total = float((x * x)[ok].sum())
+                pull[name][h] = float(np.clip((x * y)[ok].sum() / total, 0.0, 1.0)) if int(ok.sum()) >= FUND_HONEST_MIN_DAYS and total > 0 else 1.0
+    for h in FUND_HORIZONS:
+        estimates[h]["residual"] = estimates[h]["load"] - estimates[h]["wind"] - estimates[h]["solar"]
 
     targets = ["wind", "solar", "load", "residual"] + (["gas"] if gas_ready else [])
     data["residual_fc"] = data["load_fc"] - data["wind_fc"] - data["solar_fc"]
@@ -4263,7 +4372,8 @@ def power_fundamentals(zone: str, table: pd.DataFrame, weather: pd.DataFrame, en
             scored = _fund_score(actual, estimates[h][name], tested)
             same_rows = tested & estimates[h][name].notna()
             row = {"target": name, "lead": h, "n": scored["n"], "mae": scored["mae"], "share": scored["share"],
-                   "last_known": _fund_score(actual, actual.shift(h), same_rows)["share"], "operator": np.nan, "best": np.nan}
+                   "last_known": _fund_score(actual, actual.shift(h), same_rows)["share"], "operator": np.nan, "best": np.nan,
+                   "weather_known": _fund_score(actual, turned_out[h][name], same_rows)["share"], "honest": honest}
             if h == 1 and name + "_fc" in data:
                 # Both on the same days, so the two figures compare like for like.
                 both = same_rows & data[name + "_fc"].notna() & (best_lead1[name].notna() if name in best_lead1 else True)
@@ -4278,10 +4388,34 @@ def power_fundamentals(zone: str, table: pd.DataFrame, weather: pd.DataFrame, en
     # The days ahead: every day after the last complete one that the weather forecast covers.
     ahead = np.arange(last + 1, min(len(days), last + 1 + FUND_OUTLOOK_DAYS + 1))
     ahead = ahead[~design.iloc[ahead][inputs["load"] + inputs["wind"] + inputs["solar"]].isna().any(axis=1).to_numpy()]
+    scenarios = ensemble.loc[ensemble["zone"].eq(zone)] if ensemble is not None and not ensemble.empty and "zone" in ensemble.columns else pd.DataFrame()
+    if not scenarios.empty and len(ahead):
+        # The outlook stops where the weather scenarios do (ECMWF's run a day shorter than the forecast): past them a day's
+        # range could only show the models' own misses, which once made the last day's range a fifth of the day before's.
+        scenarios = scenarios.assign(date=pd.to_datetime(scenarios["date"]))
+        per_day = scenarios.groupby("date")["member"].nunique()
+        covered_days = per_day.index[per_day >= FUND_MIN_MEMBERS]
+        if len(covered_days) and covered_days.max() >= days[ahead[0]]:
+            ahead = ahead[days[ahead] <= covered_days.max()]
     if not len(ahead):
         return {"ready": False, "reason": f"The weather forecast for {zone} doesn't reach past the last day of output held. Select Update market data."}
     now = {name: float(level[name].iloc[:last + 1].dropna().iloc[-1]) if level[name].iloc[:last + 1].notna().any() else 1.0 for name in level}
     lead_days = ahead - last
+    last_value = lambda series: float(series.iloc[last]) if np.isfinite(series.iloc[last]) else 0.0
+    miss_now, phi_now = {name: last_value(day_miss[name]) for name in carried}, {name: last_value(phi[name]) for name in carried}
+    average_now = {name: float(data[name].iloc[max(0, last - 27):last + 1].mean()) for name in pull}
+    pull_ahead = {name: np.array([weights[_bucket(int(lead))] for lead in lead_days]) for name, weights in pull.items()}
+
+    def adjust(name: str, values: np.ndarray, pulled: bool = True) -> np.ndarray:
+        """As tested: the last known day's miss carried forward, then the pull toward the last four weeks' average. The pull
+        moves the central value only: scaling the weather scenarios by it would understate how far they spread."""
+        if name not in miss_now:
+            return values
+        out = values + phi_now[name] ** lead_days * miss_now[name]
+        if pulled and name in pull_ahead and np.isfinite(average_now[name]):
+            out = average_now[name] + pull_ahead[name] * (out - average_now[name])
+        return np.clip(out, 0.0, None)
+
     nuclear_from, unavailable_ahead = "Last week", np.full(len(ahead), np.nan)
     nuclear_ahead = np.full(len(ahead), float(nuclear_known.iloc[last]) if has_nuclear else 0.0)
     zone_outages = outages.loc[outages["zone"].eq(zone)] if outages is not None and not outages.empty and "zone" in outages.columns else None
@@ -4308,12 +4442,13 @@ def power_fundamentals(zone: str, table: pd.DataFrame, weather: pd.DataFrame, en
         other = np.column_stack([np.ones(len(frame)), frame[["hdd", "sat", "sun"]].to_numpy(float)]) @ other_beta
         return np.clip(np.interp(gap_values, grid, rising) + other, 0.0, None) * now["gas"]
 
-    def project(frame: pd.DataFrame) -> dict:
+    def project(frame: pd.DataFrame, pulled: bool = True) -> dict:
         """Model values for the days ahead from one set of inputs."""
-        values = {name: np.clip(np.column_stack([np.ones(len(frame)), frame[columns].to_numpy(float)]) @ beta[name], 0.0, None) * now[name] for name, columns in inputs.items()}
+        values = {name: adjust(name, np.clip(np.column_stack([np.ones(len(frame)), frame[columns].to_numpy(float)]) @ beta[name], 0.0, None) * now[name], pulled)
+                  for name, columns in inputs.items()}
         values["residual"] = values["load"] - values["wind"] - values["solar"]
         if gas_ready:
-            values["gas"] = gas_from(values["residual"] - nuclear_ahead, frame)
+            values["gas"] = adjust("gas", gas_from(values["residual"] - nuclear_ahead, frame), pulled)
         return values
 
     central = project(design.iloc[ahead])
@@ -4337,14 +4472,12 @@ def power_fundamentals(zone: str, table: pd.DataFrame, weather: pd.DataFrame, en
     outlook["nuclear_unavailable"] = unavailable_ahead
     outlook["gap"] = outlook["residual"] - nuclear_ahead
     if gas_ready:
-        outlook["gas"] = gas_from(outlook["gap"].to_numpy(float), design.iloc[ahead])
+        outlook["gas"] = adjust("gas", gas_from(outlook["gap"].to_numpy(float), design.iloc[ahead]))
 
     # Weather scenarios: each member's difference from the scenario average is added to the forecast, and run through the same models.
     members, member_designs = {}, {}
-    scenarios = ensemble.loc[ensemble["zone"].eq(zone)] if ensemble is not None and not ensemble.empty and "zone" in ensemble.columns else pd.DataFrame()
     if not scenarios.empty:
-        scenarios = scenarios.assign(date=pd.to_datetime(scenarios["date"]))
-        fields = [c for c in ("temperature", "wind_land", "wind_sea", "solar") if c in scenarios.columns and scenarios[c].notna().any()]
+        fields =[c for c in ("temperature", "wind_land", "wind_sea", "solar") if c in scenarios.columns and scenarios[c].notna().any()]
         difference = scenarios.set_index(["member", "date"])[fields]
         difference = difference - difference.groupby(level="date").transform("mean")
         tail = days[max(0, last - 5):]
@@ -4359,14 +4492,27 @@ def power_fundamentals(zone: str, table: pd.DataFrame, weather: pd.DataFrame, en
             varied["solar"] = varied["solar"].clip(lower=0.0)
             member_design = with_weather(calendar, varied)
             member_designs[member] = member_design
-            for name, values in project(member_design.reindex(days[ahead])).items():
+            for name, values in project(member_design.reindex(days[ahead]), pulled=False).items():
                 members.setdefault(name, []).append(values)
         covered = difference.groupby(level="date").size().reindex(days[ahead]).fillna(0).to_numpy() >= FUND_MIN_MEMBERS
     scenario_count = len(member_designs)
     outlook["scenarios"] = np.where(covered, scenario_count, 0) if scenario_count >= FUND_MIN_MEMBERS else 0
     deviations = {}
     for name in targets:
-        errors = {h: (data[name] - estimates[h][name])[tested].to_numpy(float) for h in FUND_HORIZONS}
+        # The models' own misses (weather as it turned out), to which today's weather scenarios add the weather's part ...
+        errors = {h: (data[name] - turned_out[h][name])[tested].to_numpy(float) for h in FUND_HORIZONS}
+        # ... and, with past forecasts held, the misses the outlook made at each lead with the weather as forecast, which
+        # held about 80% of outcomes in an 80% range at every lead in the test. The range covers the wider of the two.
+        # Solar's misses grow with the sun, so they are kept as a share of the forecast.
+        honest_errors = {}
+        if honest:
+            for h in FUND_HORIZONS:
+                miss = (data[name] - estimates[h][name])[tested & honest_rows]
+                if name == "solar":
+                    floor = 0.05 * float(data[name][tested].mean())
+                    shown = tested & honest_rows & (estimates[h][name] > floor)
+                    miss = (data[name] / estimates[h][name] - 1.0)[shown]
+                honest_errors[h] = miss.to_numpy(float)
         # Days that use the published forecast or the combination take their range from its own past misses.
         sources_today = [outlook[n + "_source"] for n in ("load", "wind", "solar")] if name == "residual" else [outlook[name + "_source"]] if name + "_source" in outlook else []
         published_errors = (data[name] - best_lead1[name])[tested & best_lead1[name].notna()].to_numpy(float) if name in best_lead1 else None
@@ -4377,8 +4523,15 @@ def power_fundamentals(zone: str, table: pd.DataFrame, weather: pd.DataFrame, en
         for position, lead in enumerate(outlook["lead"]):
             spread = deviations[name][:, position] if name in deviations and outlook["scenarios"].iloc[position] else None
             uses_published = bool(sources_today) and all(str(src.iloc[position]) != "Model" for src in sources_today)
-            past = published_errors if uses_published and published_errors is not None and np.isfinite(published_errors).sum() >= 20 else errors[_bucket(int(lead))]
-            low, high = _range_from(float(outlook[name].iloc[position]), past, spread)
+            central_value = float(outlook[name].iloc[position])
+            by_published = uses_published and published_errors is not None and np.isfinite(published_errors).sum() >= 20
+            past = published_errors if by_published else errors[_bucket(int(lead))]
+            low, high = _range_from(central_value, past, spread)
+            if honest_errors and not by_published:
+                misses = honest_errors[_bucket(int(lead))]
+                misses = misses * max(central_value, 0.0) if name == "solar" else misses
+                honest_low, honest_high = _range_from(central_value, misses)
+                low, high = min(low, honest_low), max(high, honest_high)
             lows.append(max(low, 0.0) if name != "residual" else low)
             highs.append(high)
         outlook[name + "_low"], outlook[name + "_high"] = lows, highs
@@ -4395,11 +4548,16 @@ def power_fundamentals(zone: str, table: pd.DataFrame, weather: pd.DataFrame, en
             "nuclear_span": (days[max(last - 6, 0)].date(), days[last].date()),
             "member_designs": member_designs if scenario_count >= FUND_MIN_MEMBERS else {},
             "sources": source, "nuclear_from": nuclear_from, "holidays_used": bool(design[["school", "part_hol"]].abs().sum().sum() > 0),
-            "member_gas": deviations.get("gas") if gas_ready else None}
+            "member_gas": deviations.get("gas") if gas_ready else None,
+            "honest": honest, "honest_days": int(honest_rows.sum()) if designs else 0, "carry": phi_now, "pull": pull,
+            # For Forecast Accuracy: each tested day as forecast at each lead, what the outlook shows a day ahead where ENTSO-E has published, and what happened.
+            "walked": {h: pd.DataFrame({name: estimates[h][name] for name in targets}).loc[tested] for h in FUND_HORIZONS},
+            "shown_first": pd.DataFrame({name: best_lead1[name] for name in ("load", "wind", "solar", "residual")}).loc[tested],
+            "actual": data[targets].iloc[:last + 1]}
 
 
 def gas_demand_model(consumption: Optional[pd.DataFrame], weather: pd.DataFrame, table: Optional[pd.DataFrame] = None,
-                     power: Optional[dict] = None, zone: str = "Germany-Luxembourg") -> dict:
+                     power: Optional[dict] = None, zone: str = "Germany-Luxembourg", previous: Optional[pd.DataFrame] = None) -> dict:
     """German gas demand in three parts, from Trading Hub Europe's daily figures.
 
     Small users (households and small businesses, on standard load profiles) follow the temperature of the
@@ -4441,14 +4599,31 @@ def gas_demand_model(consumption: Optional[pd.DataFrame], weather: pd.DataFrame,
         estimate = pd.Series(walked, index=days).clip(lower=0.0)
         fits[name] = {"beta": beta, "raw": estimate, "level": _level(estimate, data[name], fix_days, limits)}
     data["total"] = data["small"] + data["large"]
-    estimates = {h: {name: fits[name]["raw"] * fits[name]["level"].shift(h).fillna(1.0) for name in ("small", "large")} for h in FUND_HORIZONS}
+    estimates = {h: {name: fits[name]["raw"] * fits[name]["level"].shift(h).fillna(1.0) for name in ("small", "large")} for h in LEAD_GROUPS}
+    # With past weather forecasts held, each tested day is estimated as it would have been that morning: the weather from the run
+    # then (lead - 1 days before the day), gas-fired output from the power outlook's own forecast at that lead (not the output that
+    # happened), and a fit ending lead days before. Leads past the oldest run kept stay with the weather as it turned out.
+    honest, walked_power = {}, (power or {}).get("walked") or {}
+    for h in [h for h in LEAD_GROUPS if previous is not None and h - 1 <= max(FUND_PREVIOUS_RUNS)]:
+        frame = forecast_weather_design(design, weather, previous, h)
+        burnt = walked_power.get(_bucket(h)) if with_power else None
+        if frame is None or (with_power and (burnt is None or "gas" not in burnt)):
+            continue
+        applied = {"small": (design[small_columns].to_numpy(float), frame[small_columns].to_numpy(float), None),
+                   "large": (large_features, np.column_stack([frame[large_columns].to_numpy(float)] + ([(burnt["gas"].reindex(days) * 24.0 / 1000.0).to_numpy(float)] if with_power else [])), bounds)}
+        honest[h] = {}
+        for name, (features, inputs_then, limits_) in applied.items():
+            train, half_life, _, _ = FUND_MODELS[name]
+            walked, _ = _fund_walk(features, data[name].to_numpy(float), first, train, half_life, apply=inputs_then, bounds=limits_, lag=h)
+            honest[h][name] = pd.Series(walked, index=days).clip(lower=0.0) * fits[name]["level"].shift(h).fillna(1.0)
+        honest[h]["total"] = honest[h]["small"] + honest[h]["large"]
     tests = []
-    for h in FUND_HORIZONS:
+    for h in LEAD_GROUPS:
         estimates[h]["total"] = estimates[h]["small"] + estimates[h]["large"]
         for name in ("small", "large", "total"):
-            scored = _fund_score(data[name], estimates[h][name], tested)
-            tests.append({"target": name, "lead": h, "n": scored["n"], "mae": scored["mae"], "share": scored["share"],
-                          "last_known": _fund_score(data[name], data[name].shift(h), tested & estimates[h][name].notna())["share"]})
+            scored = _fund_score(data[name], (honest.get(h) or estimates[h])[name], tested)
+            tests.append({"target": name, "lead": h, "n": scored["n"], "mae": scored["mae"], "share": scored["share"], "honest": h in honest,
+                          "last_known": _fund_score(data[name], data[name].shift(h), tested & (honest.get(h) or estimates[h])[name].notna())["share"]})
     beta_large = fits["large"]["beta"]
     per_cold_degree = float(beta_large[1 + large_columns.index("heat15")])
     per_power = float(beta_large[-1]) if with_power else np.nan
@@ -4496,8 +4671,8 @@ def gas_demand_model(consumption: Optional[pd.DataFrame], weather: pd.DataFrame,
             totals.append(np.where(np.isnan(published), varied["small"], published) + varied["large"])
         totals = np.vstack(totals)
         spreads = totals - np.nanmean(totals, axis=0)
-    errors = {h: (data["total"] - estimates[h]["total"])[tested].to_numpy(float) for h in FUND_HORIZONS}
-    ranges = [_range_from(float(total), errors[_bucket(int(lead))], spreads[:, i] if spreads is not None else None)
+    errors = {h: (data["total"] - estimates[h]["total"])[tested].to_numpy(float) for h in LEAD_GROUPS}
+    ranges = [_range_from(float(total), errors[_bucket(int(lead), LEAD_GROUPS)], spreads[:, i] if spreads is not None else None)
               for i, (total, lead) in enumerate(zip(outlook["total"], outlook["lead"]))]
     outlook["low"], outlook["high"] = [max(low, 0.0) for low, _ in ranges], [high for _, high in ranges]
 
@@ -4512,7 +4687,8 @@ def gas_demand_model(consumption: Optional[pd.DataFrame], weather: pd.DataFrame,
             "gas_per_power": per_power, "per_cold_degree": per_cold_degree, "last_small": days[last_small].date(), "last_large": days[last_large].date(),
             "tested_days": int(tested.sum()), "scenarios": len(member_designs) if spreads is not None else 0,
             "tested_span": (days[tested.to_numpy()].min().date(), days[tested.to_numpy()].max().date()) if bool(tested.any()) else None,
-            "power_from_model": bool(with_power and power and power.get("ready") and power.get("gas_ready"))}
+            "power_from_model": bool(with_power and power and power.get("ready") and power.get("gas_ready")), "honest": sorted(honest),
+            "walked": {h: pd.DataFrame(honest.get(h) or estimates[h]).loc[tested] for h in LEAD_GROUPS}, "actual": data[["small", "large", "total"]].iloc[:last_large + 1]}
 
 
 def record_outlook(held: Optional[pd.DataFrame], outlook: pd.DataFrame, zone: str, made_on: date) -> Optional[pd.DataFrame]:
@@ -4522,6 +4698,7 @@ def record_outlook(held: Optional[pd.DataFrame], outlook: pd.DataFrame, zone: st
     if held is not None and not held.empty and (held["zone"].eq(zone) & held["made_on"].eq(stamp)).any():
         return None
     columns = [c for c in ("load", "wind", "solar", "residual", "gas") if c in outlook.columns]
+    columns += [f"{c}_{end}" for c in columns for end in ("low", "high") if f"{c}_{end}" in outlook.columns]   # ranges, to score how often they held
     new = outlook[["date", "lead"] + columns].assign(zone=zone, made_on=stamp, date=pd.to_datetime(outlook["date"]).dt.date.astype(str))
     merged = new if held is None or held.empty else pd.concat([held, new], ignore_index=True)
     return merged.loc[pd.to_datetime(merged["made_on"]) >= pd.Timestamp(made_on) - pd.Timedelta(days=FUND_HISTORY_DAYS)].reset_index(drop=True)
@@ -4537,7 +4714,7 @@ def score_outlook_record(record: Optional[pd.DataFrame], table: pd.DataFrame, zo
     part = part.merge(actual, left_on="date", right_index=True).dropna(subset=["actual", "residual"])
     if part.empty:
         return pd.DataFrame(columns=columns)
-    part = part.assign(bucket=[_bucket(int(lead)) for lead in part["lead"]], miss=(part["actual"] - part["residual"]).abs())
+    part = part.assign(bucket=[_bucket(int(lead), LEAD_GROUPS) for lead in part["lead"]], miss=(part["actual"] - part["residual"]).abs())
     grouped = part.groupby("bucket")
     out = pd.DataFrame({"lead": list(grouped.groups), "n": grouped.size().to_numpy(), "mae": grouped["miss"].mean().to_numpy(),
                         "share": (grouped["miss"].mean() / grouped["actual"].apply(lambda s: s.abs().mean())).to_numpy()})
@@ -4562,6 +4739,12 @@ EPF_FOLD_YEARS = tuple(range(2018, 2026))
 EPF_HISTORY_DAYS = 1480         # two years before VALIDATION, for the longest calibration window
 EPF_LEVELS = np.array([0.05, 0.1, 0.25, 0.5, 0.75, 0.9, 0.95])
 EPF_RESIDUAL_DAYS = 182         # a point forecast's quantiles come from its misses over this many earlier days
+# Adaptive conformal step (Gibbs and Candes, 2021): each day the level read off past misses moves by this much times the gap
+# between the target and the share of hours that fell below. In the TEST year, when misses grew from September 2026, the 80%
+# ranges held only 75-76% (daily base 71-74%) because the half-year window followed too slowly. Nothing beat the plain window
+# on the year before TEST (all p > 0.09), so the step was chosen for its guarantee (cover holds over time whatever the shift),
+# its size (0.02 over 0.005) on that year. TEST, already seen: hourly cover 78.8% DE, 78.7% FR; daily base 77.7% both; pinball unchanged.
+EPF_ADAPT_STEP = 0.02
 
 
 def epf_period(days: pd.DatetimeIndex) -> np.ndarray:
@@ -4795,12 +4978,28 @@ def gbm_forecast(design: tuple, wanted: Sequence) -> pd.DataFrame:
     return out
 
 
-def calibrate(quantiles: np.ndarray, prices: pd.DataFrame, days: pd.DatetimeIndex, window: int = EPF_RESIDUAL_DAYS) -> np.ndarray:
-    """Conformal calibration: each quantile moved by the same quantile of its own misses, by hour, over the earlier window
-    (each known at the auction). days must run one a day. On LightGBM's quantiles it brought 73% coverage of the 80% range to 80%."""
-    actual = prices.reindex(days).to_numpy()
-    shift = np.stack([pd.DataFrame(actual - quantiles[k]).shift(1).rolling(window, min_periods=60).quantile(level).to_numpy() for k, level in enumerate(EPF_LEVELS)])
-    return np.sort(quantiles + shift, axis=0)
+def calibrate(quantiles: np.ndarray, prices: pd.DataFrame, days: pd.DatetimeIndex, window: int = EPF_RESIDUAL_DAYS,
+              step: float = EPF_ADAPT_STEP) -> np.ndarray:
+    """Conformal calibration: each quantile moved by a quantile of its own misses, by hour, over the earlier window (each known
+    at the auction). The level read off those misses adapts: after each day it moves by step x (target - share of hours that
+    fell below), so when misses grow the ranges widen within weeks instead of waiting for the window. With step 0 this is the
+    plain rolling quantile. days must run one a day. On LightGBM's quantiles it brought 73% coverage of the 80% range to 80%."""
+    actual = prices.reindex(days).to_numpy(float)
+    q = np.asarray(quantiles, float)
+    misses, level, out = actual[None] - q, EPF_LEVELS.astype(float), np.full(np.shape(quantiles), np.nan)
+    for t in range(len(days)):
+        past = misses[:, max(0, t - window):t]
+        if past.shape[1] >= 60:
+            count = np.isfinite(past).sum(axis=1)                  # levels × hours; NaNs sort last
+            ordered, top = np.sort(past, axis=1), np.maximum(count - 1, 0)
+            position = level[:, None] * top
+            below = np.floor(position).astype(int)
+            pick = lambda index: np.take_along_axis(ordered, index[:, None, :], axis=1)[:, 0]
+            shift = pick(below) + (position - below) * (pick(np.minimum(below + 1, top)) - pick(below))
+            out[:, t] = q[:, t] + np.where(count >= 60, shift, np.nan)
+        if step and np.isfinite(out[:, t]).all() and np.isfinite(actual[t]).all():
+            level = np.clip(level + step * (EPF_LEVELS - (actual[t][None] <= np.sort(out[:, t], axis=0)).mean(axis=1)), 0.005, 0.995)
+    return np.sort(out, axis=0)
 
 
 def residual_quantiles(point: pd.DataFrame, prices: pd.DataFrame, window: int = EPF_RESIDUAL_DAYS) -> np.ndarray:
@@ -4914,6 +5113,120 @@ def epf_self_checks() -> str:
     return (f"On a synthetic market with a known rule, LEAR misses by {mae:.2f} (the noise alone is 1.60) and the cross-year model by {cross:.2f}, against "
             f"{naive:.2f} for the day before. Scrambling every later price leaves LEAR's forecast unchanged, an input built from tomorrow's price is caught, "
             "and the cross-year model's inputs for a day don't change when everything after its auction is removed.")
+
+
+# =============================================================================
+# SECTION 2I · FORECAST ACCURACY: EVERY FORECAST SCORED THE SAME WAY
+# Each forecast is scored on days it was made for from only what was known that morning (a walk-forward replay, or the
+# forecasts the app saved as made), against simple forecasts known at the same moment. The miss is the mean absolute
+# error, also as a share of the mean absolute outcome; "better by" is one minus its ratio to the best yardstick's on the
+# same days; DM p is the one-sided Diebold-Mariano p-value that it misses less than that yardstick.
+# =============================================================================
+ACCURACY_MIN_DAYS = 20
+WINTER_ORIGINS = ((10, 1), (11, 1), (12, 1), (1, 1), (2, 1), (3, 1))     # dates the end-of-March projection is replayed from
+
+
+def yardsticks(actual: pd.Series, lead: int) -> dict:
+    """Simple forecasts of each day made with outcomes known to `lead` days before it (actual runs one row a day): the last
+    known day, the same weekday in the latest week known, and the average of the last four weeks known."""
+    return {"Last known day": actual.shift(lead), "Same weekday": actual.shift(7 * math.ceil(lead / 7)),
+            "Last 4 weeks": actual.rolling(28, min_periods=20).mean().shift(lead)}
+
+
+def dm_lead_pvalue(loss, base_loss, lead: int = 1) -> float:
+    """One-sided Diebold-Mariano p-value that loss is smaller than base_loss, one day per observation. Forecasts made `lead`
+    days ahead share news over lead - 1 days, so their gaps are autocorrelated: Newey-West variance with lead - 1 lags and
+    the Harvey-Leybourne-Newbold small-sample correction."""
+    d = np.asarray(loss, float) - np.asarray(base_loss, float)
+    d = d[np.isfinite(d)]
+    n, h = len(d), max(int(lead), 1)
+    if n < 10 or not d.std() > 0:
+        return float("nan")
+    c = d - d.mean()
+    variance = (c @ c + 2.0 * sum((1.0 - k / h) * (c[k:] @ c[:-k]) for k in range(1, min(h, n)))) / n
+    correction = math.sqrt(max((n + 1 - 2 * h + h * (h - 1) / n) / n, 1e-12))
+    from scipy.stats import t
+    return float(t.cdf(d.mean() / math.sqrt(max(variance, 1e-18) / n) * correction, n - 1))
+
+
+def _scored_days(actual: pd.Series, forecast: pd.Series, rows: Optional[pd.Series]) -> pd.Series:
+    keep = actual.notna() & forecast.notna()
+    return keep & rows.reindex(actual.index, fill_value=False).astype(bool) if rows is not None else keep
+
+
+def accuracy_row(actual: pd.Series, forecast: pd.Series, lead: int, low: Optional[pd.Series] = None, high: Optional[pd.Series] = None,
+                 rows: Optional[pd.Series] = None) -> dict:
+    """A forecast against what happened and the yardsticks, on the days all of them cover. actual runs one row a day."""
+    forecast = forecast.reindex(actual.index).astype(float)
+    sticks = yardsticks(actual, lead)
+    ok = _scored_days(actual, forecast, rows)
+    for stick in sticks.values():
+        ok &= stick.notna()
+    out = {"Days": int(ok.sum()), "From": None, "To": None, "Miss": np.nan, "Miss %": np.nan, "Bias": np.nan, "Yardstick": "",
+           "Yardstick miss %": np.nan, "Better by": np.nan, "DM p": np.nan, "Range held": np.nan}
+    if out["Days"] < ACCURACY_MIN_DAYS:
+        return out
+    a, f = actual[ok].to_numpy(float), forecast[ok].to_numpy(float)
+    scale, miss = float(np.abs(a).mean()), np.abs(a - f)
+    misses = {name: np.abs(a - stick[ok].to_numpy(float)) for name, stick in sticks.items()}
+    best = min(misses, key=lambda name: misses[name].mean())
+    out.update({"From": actual.index[ok][0].date(), "To": actual.index[ok][-1].date(), "Miss": float(miss.mean()), "Bias": float((f - a).mean()),
+                "Miss %": float(miss.mean() / scale) if scale > 0 else np.nan, "Yardstick": best,
+                "Yardstick miss %": float(misses[best].mean() / scale) if scale > 0 else np.nan,
+                "Better by": float(1.0 - miss.mean() / misses[best].mean()) if misses[best].mean() > 0 else np.nan,
+                "DM p": dm_lead_pvalue(miss, misses[best], lead)})
+    if low is not None and high is not None:
+        lo, hi = (s.reindex(actual.index).astype(float)[ok].to_numpy() for s in (low, high))
+        ranged = np.isfinite(lo) & np.isfinite(hi)
+        if ranged.sum() >= ACCURACY_MIN_DAYS:
+            out["Range held"] = float(((a >= lo) & (a <= hi))[ranged].mean())
+    return out
+
+
+def accuracy_detail(actual: pd.Series, forecast: pd.Series, lead: int, low: Optional[pd.Series] = None, high: Optional[pd.Series] = None,
+                    rows: Optional[pd.Series] = None) -> pd.DataFrame:
+    """Each forecast, newest first: the day it is for, the last day whose outcome it could see, what happened, the miss
+    and the last known day's miss."""
+    forecast = forecast.reindex(actual.index).astype(float)
+    keep = _scored_days(actual, forecast, rows)
+    days = actual.index[keep]
+    out = pd.DataFrame({"For": days.date, "Data to": (days - pd.Timedelta(days=lead)).date, "Forecast": forecast[keep].to_numpy(float),
+                        "Actual": actual[keep].to_numpy(float)})
+    out["Miss"] = out["Forecast"] - out["Actual"]
+    out["Last known day's miss"] = actual.shift(lead)[keep].to_numpy(float) - out["Actual"].to_numpy()
+    if low is not None and high is not None:
+        out["Low"], out["High"] = (s.reindex(actual.index).astype(float)[keep].to_numpy() for s in (low, high))
+        out["In range"] = np.where(np.isfinite(out["Low"]) & np.isfinite(out["High"]), (out["Actual"] >= out["Low"]) & (out["Actual"] <= out["High"]), None)
+    return out.iloc[::-1].reset_index(drop=True)
+
+
+def winter_accuracy(fill: pd.Series, hdd: pd.Series, origins: Sequence[tuple] = WINTER_ORIGINS) -> pd.DataFrame:
+    """The end-of-March storage projection replayed on each past winter from several dates, from only what was known then: the
+    model fitted on days up to that date, the weather after it the average of earlier winters on the same dates (the 'normal'
+    case; the 15-day forecast isn't kept for past winters), and its recent gap to the model. The yardstick is the fill then plus
+    the average change to 31 March of the winters before."""
+    fill = fill.dropna().asfreq("D") if not fill.dropna().empty else fill
+    rows = []
+    for winter in sorted({winter_of(d.date()) for d in fill.dropna().index}):
+        end = date(winter + 1, 3, 31)
+        actual = _fill_on(fill, end)
+        for month, day in origins if actual is not None else ():
+            origin = date(winter + (1 if month < 7 else 0), month, day)
+            start_fill, known = _fill_on(fill, origin), fill.loc[:pd.Timestamp(origin)]
+            model = fit_storage_model(known, hdd.loc[:pd.Timestamp(origin)])
+            if start_fill is None or model is None or model["hdd_effect"] >= 0:
+                continue
+            days = pd.date_range(origin + timedelta(days=1), end, freq="D")
+            earlier = [hdd.reindex(pd.DatetimeIndex([_in_other_winter(d.date(), winter, w) for d in days])).to_numpy(float) for w in range(winter - 12, winter)]
+            earlier = [e for e in earlier if np.isfinite(e).all()]
+            changes = past_winter_changes(known, origin, winter)
+            if len(earlier) < OUTLOOK_MIN_WEATHER_YEARS or len(changes) < OUTLOOK_MIN_WINTERS:
+                continue
+            bias = recent_model_bias(model, known, hdd, pd.Timestamp(origin))
+            rows.append({"winter": winter, "origin": origin, "ahead": len(days), "start": start_fill, "actual": actual,
+                         "model": float(simulate_fill(model, start_fill, days, np.mean(earlier, axis=0), bias)[-1]),
+                         "yardstick": start_fill + float(np.mean(list(changes.values())))})
+    return pd.DataFrame(rows, columns=["winter", "origin", "ahead", "start", "actual", "model", "yardstick"])
 
 
 # =============================================================================
@@ -5472,6 +5785,9 @@ DEFAULT_SETTINGS = {"eur_per_gbp": 1.17, "eur_per_usd": 0.92, "auto_update": 1.0
 # variables or a keys file beside the app. Keep that file out of any shared folder or repository.
 # =============================================================================
 HTTP_TIMEOUT_SECONDS = 25
+# Open-Meteo's past-weather archives answer slowly for many points: France's 30 outlook points took about 20 s for 50 days in
+# Nov 2026, so 25 s timed out. Those requests run in the background update, where waiting longer costs nothing.
+WEATHER_ARCHIVE_TIMEOUT_SECONDS = 90
 MAX_API_RESPONSE_BYTES = 20 * 1024 * 1024
 KEYS_FILE_NAME = "merit_keys.toml"
 ENTSOE_WINDOW_DAYS = 360
@@ -5548,8 +5864,8 @@ def _build_url(url: str, params: Optional[dict] = None) -> str:
     return url + separator + urlencode(clean, doseq=True)
 
 
-def _json_get(url: str, params: Optional[dict] = None, headers: Optional[dict] = None) -> dict | list:
-    body, _ = _http_get_bytes(url, params=params, headers=headers)
+def _json_get(url: str, params: Optional[dict] = None, headers: Optional[dict] = None, timeout: int = HTTP_TIMEOUT_SECONDS) -> dict | list:
+    body, _ = _http_get_bytes(url, params=params, headers=headers, timeout=timeout)
     try:
         return json.loads(body.decode("utf-8-sig"))
     except Exception as exc:
@@ -5835,7 +6151,14 @@ def _entsog_pages(path: str, params: dict, _json_get_fn=None, page: int = 2000) 
     are read until its stated total."""
     rows, offset = [], 0
     while True:
-        payload = (_json_get_fn or _json_get)(f"{ENTSOG_BASE}/{path}", params={**params, "limit": str(page), "offset": str(offset)})
+        for attempt in range(3):          # ENTSOG drops one request in a hundred or so: a first download makes over a hundred
+            try:
+                payload = (_json_get_fn or _json_get)(f"{ENTSOG_BASE}/{path}", params={**params, "limit": str(page), "offset": str(offset)})
+                break
+            except (RuntimeError, OSError):
+                if attempt == 2:
+                    raise
+                sleep(5.0 * (attempt + 1))
         part = _payload_rows(payload)
         rows += part
         offset += len(part)
@@ -5977,7 +6300,7 @@ def fetch_gas_basket_ensemble(api_key: str = "", _json_get_fn=None) -> pd.DataFr
     if api_key.strip():
         params["apikey"] = api_key.strip()
     payload = (_json_get_fn or _json_get)(OPEN_METEO_ENSEMBLE_BASE, params=params)
-    frames = []
+    frames = []      # members keep Open-Meteo's names; GAS_MEMBER turns them into the numbers the outlook's scenarios use
     for city, answer in zip(GAS_BASKET, payload if isinstance(payload, list) else [payload]):
         hourly = answer.get("hourly", {}) if isinstance(answer, dict) else {}
         members = {k: v for k, v in hourly.items() if re.fullmatch(r"temperature_2m(_member\d+)?", k)}
@@ -5994,6 +6317,96 @@ def fetch_gas_basket_ensemble(api_key: str = "", _json_get_fn=None) -> pd.DataFr
     return basket.rename("temperature").reset_index()
 
 
+def fetch_basket_previous_runs(start: date, end: date, _json_get_fn=None, wait: Callable[[float], None] = sleep) -> tuple[pd.DataFrame, str]:
+    """The basket's temperature as forecast some days before each day (FUND_PREVIOUS_RUNS), from Open-Meteo's past model runs,
+    for testing EU gas demand as it would have been forecast: date, back, temperature (weighted like the basket, every city
+    needed). 30 days a request, a little apart, as fetch_zone_previous_runs; days fetched before a failure are kept."""
+    suffixes = [f"_previous_day{k}" for k in FUND_PREVIOUS_RUNS]
+    frames, cursor, failure = [], start, ""
+    while cursor <= end and not failure:
+        stop = min(cursor + timedelta(days=29), end)
+        if frames:
+            wait(15.0)
+        payload = None
+        for attempt in (1, 2):
+            try:
+                payload = (_json_get_fn or partial(_json_get, timeout=WEATHER_ARCHIVE_TIMEOUT_SECONDS))(OPEN_METEO_PREVIOUS_RUNS_BASE, params=_basket_params(
+                    hourly=",".join("temperature_2m" + s for s in suffixes), start_date=cursor.isoformat(), end_date=stop.isoformat()))
+                break
+            except Exception as exc:
+                if attempt == 1 and open_meteo_minute_limit(exc):
+                    wait(RATE_LIMIT_WAIT_SECONDS)
+                    continue
+                failure = str(exc)
+        if payload is None:
+            break
+        for city, answer in zip(GAS_BASKET, payload if isinstance(payload, list) else [payload]):
+            hourly = answer.get("hourly", {}) if isinstance(answer, dict) else {}
+            if hourly.get("time"):
+                frame = pd.DataFrame({back: pd.to_numeric(pd.Series(hourly.get("temperature_2m" + s, [])), errors="coerce") for back, s in zip(FUND_PREVIOUS_RUNS, suffixes)})
+                frame["date"] = pd.to_datetime(pd.Series(hourly["time"]).str[:10])
+                daily = frame.groupby("date").mean().stack().rename("temperature").reset_index()
+                frames.append(daily.rename(columns={daily.columns[1]: "back"}).assign(city=city))
+        cursor = stop + timedelta(days=1)
+    if not frames:
+        return pd.DataFrame(columns=["date", "back", "temperature"]), failure or "Open-Meteo returned no past forecasts for the gas demand cities."
+    data = pd.concat(frames, ignore_index=True).pivot_table(index=["date", "back"], columns="city", values="temperature")
+    weights = pd.Series({city: v[2] for city, v in GAS_BASKET.items()})
+    basket = (data.reindex(columns=weights.index) * weights).sum(axis=1, min_count=len(weights)) / weights.sum()
+    return basket.dropna().rename("temperature").reset_index().assign(back=lambda f: f["back"].astype(int)), failure
+
+
+def gas_demand_walk(demand: pd.Series, temperature: pd.Series, previous: Optional[pd.DataFrame], renewables: Optional[pd.DataFrame] = None,
+                    renewables_then: Optional[dict] = None, leads: Sequence[int] = (1, 3, 7)) -> dict:
+    """EU gas demand for each day held with past forecasts, as the projection would have made it `lead` days after the last known
+    gas day: the model refitted each week on days known then (with the weather as it turned out, as the app fits it), the basket
+    temperature from the run made lead - 1 days before the day (days already over as they turned out), wind and sun from ENTSO-E's
+    forecast a day ahead and, further out, the power outlook's own forecasts at that lead (renewables_then: lead -> GW by day),
+    and the last known day's miss carried forward by phi^lead. Returns {lead: forecast by day}."""
+    if previous is None or previous.empty or demand.dropna().empty:
+        return {}
+    held = demand.dropna()
+    runs = {int(back): part.assign(date=pd.to_datetime(part["date"])).drop_duplicates("date", keep="last").set_index("date")["temperature"]
+            for back, part in previous.groupby("back")}
+    tested = held.index[held.index >= min(series.index.min() for series in runs.values())]
+    if tested.empty:
+        return {}
+    betas = {}
+    beta_for = lambda origin: betas.setdefault(origin - pd.Timedelta(days=origin.day_of_week),
+                                               fit_gas_demand(held, temperature, until=origin - pd.Timedelta(days=origin.day_of_week), renewables=renewables))
+    # The model's own misses as each week's fit would have made them, for the carried miss and its fade.
+    first = tested[0] - pd.Timedelta(days=400)
+    misses = {}
+    for day in held.index[held.index >= first]:
+        beta = beta_for(day - pd.Timedelta(days=1))
+        if beta is not None:
+            misses[day] = float(held.loc[day] - (gas_demand_design(pd.DatetimeIndex([day]), temperature, renewables) @ beta)[0])
+    misses = pd.Series(misses).asfreq("D")
+    phi = misses.rolling(365, min_periods=60).corr(misses.shift(1)).clip(0.0, 0.95)
+    out = {}
+    for lead in leads:
+        kept = [back for back in sorted(runs) if back >= max(lead - 1, 1)]
+        if not kept:
+            continue
+        run, values = runs[kept[0]], {}
+        for day in tested:
+            origin = day - pd.Timedelta(days=lead)
+            beta = beta_for(origin)
+            path = pd.date_range(origin + pd.Timedelta(days=1), day)
+            if beta is None or run.reindex(path).isna().any():
+                continue
+            weather = temperature.loc[:origin].combine_first(run.reindex(path))       # what was known that morning
+            ren = None
+            if renewables is not None:
+                then = renewables.loc[:origin] if lead > 1 and renewables_then is not None else renewables.loc[:day]
+                ren = then.combine_first(renewables_then[lead].reindex(path)) if lead > 1 and renewables_then is not None and lead in renewables_then else then
+            value = float((gas_demand_design(pd.DatetimeIndex([day]), weather, ren) @ beta)[0])
+            carried = float(phi.get(origin, np.nan)) ** lead * float(misses.get(origin, np.nan))
+            values[day] = value + (carried if np.isfinite(carried) else 0.0)
+        out[lead] = pd.Series(values, dtype=float)
+    return out
+
+
 def gas_basket_temperature(weather: Optional[pd.DataFrame]) -> pd.Series:
     """The basket's temperature by day, weighted by gas use. A day counts only with every city."""
     if weather is None or weather.empty:
@@ -6003,22 +6416,71 @@ def gas_basket_temperature(weather: Optional[pd.DataFrame]) -> pd.Series:
     return ((table.reindex(columns=weights.index) * weights).sum(axis=1, min_count=len(weights)) / weights.sum()).dropna()
 
 
-def gas_demand_design(days: pd.DatetimeIndex, temperature: pd.Series) -> np.ndarray:
+GAS_POWER_ZONES = ("Germany-Luxembourg", "France")
+GAS_MEMBER = lambda name: int(re.search(r"(\d+)\s*$", str(name)).group(1)) if re.search(r"(\d+)\s*$", str(name)) else 0     # control run is 0
+
+
+def entsoe_daily_renewables(frames: dict) -> pd.DataFrame:
+    """German and French wind and solar output as ENTSO-E forecast it the evening before, daily average GW summed over the
+    zones (a day counts only with every zone): what gas plants didn't have to make."""
+    parts = []
+    for zone, frame in frames.items():
+        tz = ENTSOE_ZONES[zone]["timezone"]
+        parts.append(pd.DataFrame({"wind": forecast_matrix(frame, tz, "wind").mean(axis=1, skipna=False), "solar": forecast_matrix(frame, tz, "solar").mean(axis=1, skipna=False)}) / 1000.0)
+    if len(parts) < len(GAS_POWER_ZONES) or any(p.empty for p in parts):
+        return pd.DataFrame(columns=["wind", "solar"])
+    return sum(p.reindex(parts[0].index.union(p.index)) for p in parts).dropna()
+
+
+def renewables_from_weather(history: dict, weather: Optional[pd.DataFrame], ensemble: Optional[pd.DataFrame]) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Wind and solar GW for days ENTSO-E hasn't forecast yet, from the outlook's weather (wind power index over land and sea,
+    sunshine), each zone scaled by its fleet's output per unit of weather over the last year held. Returns the forecast by day
+    and each ECMWF scenario's (date, member, wind, solar), summed over the zones."""
+    forecast, members = [], []
+    for zone, frame in history.items():
+        if weather is None or weather.empty or frame is None or frame.empty:
+            return pd.DataFrame(columns=["wind", "solar"]), pd.DataFrame(columns=["date", "member", "wind", "solar"])
+        tz = ENTSOE_ZONES[zone]["timezone"]
+        mw = pd.DataFrame({"wind": forecast_matrix(frame, tz, "wind").mean(axis=1, skipna=False), "solar": forecast_matrix(frame, tz, "solar").mean(axis=1, skipna=False)}) / 1000.0
+        wx = weather.loc[weather["zone"].eq(zone)].assign(date=lambda f: pd.to_datetime(f["date"])).drop_duplicates("date", keep="last").set_index("date")
+        both = mw.join(wx[["wind_land", "wind_sea", "solar"]].rename(columns={"solar": "sun"}), how="inner").dropna(subset=["wind", "solar", "wind_land", "sun"]).iloc[-365:]
+        if len(both) < 60:
+            return pd.DataFrame(columns=["wind", "solar"]), pd.DataFrame(columns=["date", "member", "wind", "solar"])
+        sea = both["wind_sea"].notna().all()
+        wind_x = both[["wind_land", "wind_sea"]] if sea else both[["wind_land"]]
+        wind_beta = np.clip(np.linalg.lstsq(wind_x.to_numpy(float), both["wind"].to_numpy(float), rcond=None)[0], 0.0, None)
+        solar_beta = float((both["solar"] * both["sun"]).sum() / max((both["sun"] ** 2).sum(), 1e-9))
+        convert = lambda f: pd.DataFrame({"wind": f[wind_x.columns].to_numpy(float) @ wind_beta, "solar": solar_beta * f["solar"].to_numpy(float)}, index=f.index)
+        forecast.append(convert(wx))
+        if ensemble is not None and not ensemble.empty:
+            part = ensemble.loc[ensemble["zone"].eq(zone)].assign(date=lambda f: pd.to_datetime(f["date"]), member=lambda f: f["member"].map(GAS_MEMBER))
+            members.append(convert(part.set_index(["date", "member"])))
+    total = sum(forecast[1:], forecast[0]) if forecast else pd.DataFrame(columns=["wind", "solar"])
+    scenarios = (sum(members[1:], members[0]).reset_index() if len(members) == len(history) else pd.DataFrame(columns=["date", "member", "wind", "solar"]))
+    return total.dropna(), scenarios.dropna() if len(scenarios) else scenarios
+
+
+def gas_demand_design(days: pd.DatetimeIndex, temperature: pd.Series, renewables: Optional[pd.DataFrame] = None) -> np.ndarray:
     """Month, weekday, Christmas, heating below 18 and below 10 degrees on the day, heating the two days before (buildings keep
-    their warmth), and cooling above 22 degrees (gas burnt for air conditioning)."""
+    their warmth), cooling above 22 degrees (gas burnt for air conditioning), and with renewables (GW by day) German and French
+    wind, more so from October to March, and sun: what gas plants don't have to make."""
     t = lambda lag: temperature.reindex(days - pd.Timedelta(days=lag)).to_numpy(float)
     hinge = lambda values, base: np.clip(base - values, 0.0, None)
     month = np.array([days.month == k for k in range(1, 13)], float).T
     weekday = np.array([days.day_of_week == k for k in range(1, 7)], float).T
     christmas = (((days.month == 12) & (days.day >= 24)) | ((days.month == 1) & (days.day == 1))).astype(float)[:, None]
-    return np.column_stack([month, weekday, christmas, hinge(t(0), 18.0), hinge(t(0), 10.0), hinge(t(1), 18.0), hinge(t(2), 18.0), np.clip(t(0) - 22.0, 0.0, None)])
+    columns = [month, weekday, christmas, hinge(t(0), 18.0), hinge(t(0), 10.0), hinge(t(1), 18.0), hinge(t(2), 18.0), np.clip(t(0) - 22.0, 0.0, None)]
+    if renewables is not None:
+        wind, solar = (renewables[c].reindex(days).to_numpy(float) for c in ("wind", "solar"))
+        columns += [wind, wind * days.month.isin([10, 11, 12, 1, 2, 3]), solar]
+    return np.column_stack(columns)
 
 
-def fit_gas_demand(demand: pd.Series, temperature: pd.Series, until: Optional[pd.Timestamp] = None) -> Optional[np.ndarray]:
+def fit_gas_demand(demand: pd.Series, temperature: pd.Series, until: Optional[pd.Timestamp] = None, renewables: Optional[pd.DataFrame] = None) -> Optional[np.ndarray]:
     """Least squares on every day held up to until, a year back counting half."""
     days = demand.dropna().index
     days = days[days <= until] if until is not None else days
-    X, y = gas_demand_design(days, temperature), demand.reindex(days).to_numpy(float)
+    X, y = gas_demand_design(days, temperature, renewables), demand.reindex(days).to_numpy(float)
     ok = np.isfinite(X).all(axis=1) & np.isfinite(y)
     if ok.sum() < 365:
         return None
@@ -6026,7 +6488,7 @@ def fit_gas_demand(demand: pd.Series, temperature: pd.Series, until: Optional[pd
     return np.linalg.lstsq(X[ok] * root[:, None], y[ok] * root, rcond=None)[0]
 
 
-def gas_demand_check(demand: pd.Series, temperature: pd.Series, days: int = 364) -> dict:
+def gas_demand_check(demand: pd.Series, temperature: pd.Series, days: int = 364, renewables: Optional[pd.DataFrame] = None) -> dict:
     """The last year, each week forecast by a model fitted only on the weeks before it, with the weather as it turned out:
     average miss against last week's average. (The test with forecast weather is in the notes above GAS_BASKET.)"""
     held = demand.dropna()
@@ -6034,11 +6496,11 @@ def gas_demand_check(demand: pd.Series, temperature: pd.Series, days: int = 364)
         return {}
     errors, naive = [], []
     for start in pd.date_range(held.index[-1] - pd.Timedelta(days=days - 1), held.index[-1], freq="7D"):
-        beta = fit_gas_demand(held, temperature, until=start - pd.Timedelta(days=1))
+        beta = fit_gas_demand(held, temperature, until=start - pd.Timedelta(days=1), renewables=renewables)
         week = pd.date_range(start, periods=7).intersection(held.index)
         if beta is None or week.empty:
             continue
-        errors.append(pd.Series(held.reindex(week).to_numpy() - gas_demand_design(week, temperature) @ beta, index=week))
+        errors.append(pd.Series(held.reindex(week).to_numpy() - gas_demand_design(week, temperature, renewables) @ beta, index=week))
         naive += list(np.abs(held.reindex(week).to_numpy() - held.loc[:start - pd.Timedelta(days=1)].iloc[-7:].mean()))
     errors = pd.concat(errors).dropna() if errors else pd.Series(dtype=float)
     if len(errors) < 60:
@@ -6049,30 +6511,47 @@ def gas_demand_check(demand: pd.Series, temperature: pd.Series, days: int = 364)
             "errors": errors.asfreq("D"), "phi": phi if np.isfinite(phi) else 0.0}
 
 
-def gas_projection(daily: pd.DataFrame, weather: Optional[pd.DataFrame], ensemble: Optional[pd.DataFrame], storage: Optional[pd.DataFrame]) -> dict:
+def gas_projection(daily: pd.DataFrame, weather: Optional[pd.DataFrame], ensemble: Optional[pd.DataFrame], storage: Optional[pd.DataFrame],
+                   renewables: Optional[pd.DataFrame] = None, renewables_ahead: Optional[pd.DataFrame] = None, renewables_scenarios: Optional[pd.DataFrame] = None) -> dict:
     """The next days of the balance: demand from the weather forecast (a range from ECMWF's scenarios), supply and exports at
-    their last 14 days' average, and storage taking the difference."""
+    their last 14 days' average, and storage taking the difference. With renewables (ENTSO-E's German and French wind and solar
+    forecasts, GW by day, as held) and renewables_ahead (the same from the weather, for later days), gas burnt for power moves
+    with wind and sun: chosen on 2025 and confirmed on 2026, it cut the error by 5% a day ahead and 6% at two days (DM p < 0.05)."""
     temperature = gas_basket_temperature(weather)
     if daily is None or daily.empty or temperature.empty:
         return {"ready": False, "reason": "This needs the gas balance and the temperature forecast for its cities. Select Update market data."}
     demand = daily["Implied demand"]
-    beta = fit_gas_demand(demand, temperature)
+    last = demand.dropna().index[-1]
+    ren = None
+    if renewables is not None and len(renewables.dropna().index.intersection(demand.dropna().index)) >= 548:
+        ren = renewables.combine_first(renewables_ahead) if renewables_ahead is not None and len(renewables_ahead) else renewables
+        horizon = pd.date_range(last + pd.Timedelta(days=1), periods=7)
+        if ren.reindex(horizon).isna().any(axis=1).sum() > 2:
+            ren = None              # no wind and sun ahead: the model without them, rather than a short projection
+    beta = fit_gas_demand(demand, temperature, renewables=ren)
     if beta is None:
         return {"ready": False, "reason": "This needs a year of the gas balance with temperatures to fit the demand model."}
-    last = demand.dropna().index[-1]
     days = pd.date_range(last + pd.Timedelta(days=1), temperature.index.max())[:GAS_HORIZON_DAYS + 3]
-    days = days[np.isfinite(gas_demand_design(days, temperature)).all(axis=1)]
+    days = days[np.isfinite(gas_demand_design(days, temperature, ren)).all(axis=1)]
     if len(days) < 3:
         return {"ready": False, "reason": "The temperature forecast doesn't reach past the last gas day held yet. Select Update market data."}
-    central = gas_demand_design(days, temperature) @ beta
+    central = gas_demand_design(days, temperature, ren) @ beta
     shown = temperature.reindex(days).to_numpy()
     members, first = [], None
     if ensemble is not None and not ensemble.empty:
-        scenarios = ensemble.assign(date=pd.to_datetime(ensemble["date"])).pivot_table(index="date", columns="member", values="temperature")
+        scenarios = ensemble.assign(date=pd.to_datetime(ensemble["date"]), member=ensemble["member"].map(GAS_MEMBER)).pivot_table(index="date", columns="member", values="temperature")
         first = scenarios.index.min()
+        windy = renewables_scenarios.assign(date=pd.to_datetime(renewables_scenarios["date"])) if ren is not None and renewables_scenarios is not None and len(renewables_scenarios) else None
+        published = renewables.dropna().index.max() if ren is not None else None      # ENTSO-E's own forecast reaches this day
+        member_ren = []
         for member in scenarios.columns:
             path = scenarios[member].dropna().combine_first(temperature)      # each scenario from its first day; before it, the forecast
-            members.append(gas_demand_design(days, path) @ beta)
+            ren_path = ren
+            if windy is not None:                                              # the same ECMWF member's wind and sun, so each scenario is one weather
+                own = windy.loc[windy["member"].eq(member)].set_index("date")[["wind", "solar"]]
+                ren_path = own.loc[own.index > published].combine_first(ren)
+                member_ren.append(ren_path.reindex(days).to_numpy(float))
+            members.append(gas_demand_design(days, path, ren_path) @ beta)
     weather_spread = np.zeros((1, len(days)))
     if len(members) >= 10:
         members = np.array(members)
@@ -6082,12 +6561,15 @@ def gas_projection(daily: pd.DataFrame, weather: Optional[pd.DataFrame], ensembl
         central = np.where(late, mean, central)
         shown = np.where(late, scenarios.mean(axis=1).reindex(days).to_numpy(), shown)
         weather_spread = members - mean
-    check = gas_demand_check(demand, temperature)
+        if ren is not None and len(member_ren) == len(members):     # the table shows the wind and sun the demand came from
+            ren = ren.copy()
+            ren.loc[days[late], ["wind", "solar"]] = np.nanmean(np.array(member_ren), axis=0)[late]
+    check = gas_demand_check(demand, temperature, renewables=ren)
     # A miss carries partly into the next days (lag-one correlation about 0.6): the last known day's miss, fading by phi a day.
     # Tested with temperatures as forecast at the time, it cut the error by 20% a day ahead, 7% at two days and 4% at three.
     ahead = (days - last).days.to_numpy()
     phi, errors = check.get("phi", 0.0), check.get("errors", pd.Series(dtype=float))
-    last_miss = float(demand.loc[last] - (gas_demand_design(pd.DatetimeIndex([last]), temperature) @ beta)[0])
+    last_miss = float(demand.loc[last] - (gas_demand_design(pd.DatetimeIndex([last]), temperature, ren) @ beta)[0])
     central = central + (phi ** ahead) * (last_miss if np.isfinite(last_miss) else 0.0)
     spread = paths = None
     if len(errors.dropna()) >= 120:
@@ -6108,7 +6590,10 @@ def gas_projection(daily: pd.DataFrame, weather: Optional[pd.DataFrame], ensembl
     fill = lambda draws: (stock - np.cumsum(draws, axis=-1) / 1000.0) / volume * 100.0
     out = {"ready": True, "days": days, "last": last, "demand": central, "temperature": shown, "supply": supply, "net": net,
            "withdrawal": central - net, "stock": stock, "volume": volume, "fill": fill(central - net), "start_fill": stock / volume * 100.0,
-           "check": check, "recent": demand.iloc[-60:], "beta": beta, "last_miss": last_miss, "phi": phi, "members": len(members)}
+           "check": check, "recent": demand.iloc[-60:], "beta": beta, "last_miss": last_miss, "phi": phi, "members": len(members),
+           "renewables": ren.reindex(days) if ren is not None else None,
+           # GWh/d of gas per GW of German and French wind, in winter (October to March) and in summer
+           "wind_effect": (float(beta[-3] + beta[-2]), float(beta[-3])) if ren is not None else None}
     if spread is not None:
         flat = spread.reshape(-1, len(days))
         filled = fill(flat - net)
@@ -6844,8 +7329,9 @@ def fetch_entsoe_series(token: str, series_kind: str, zone_name: str,
     request_http = _http_fn or _http_get_bytes
     # ENTSO-E serves up to a year per request. Generation holds many series, so it uses shorter windows, and a year of
     # RTE's load forecast times out, so it is asked for by quarter.
+    # A year of German wind and solar forecasts (quarter-hours, three series) timed out too, so it is asked for by quarter as well.
     span = (ENTSOE_GENERATION_WINDOW_DAYS if parser_kind == "generation" and document_type == "A75" else
-            90 if series_kind == "Day-ahead load forecast" else ENTSOE_WINDOW_DAYS)
+            90 if series_kind in ("Day-ahead load forecast", "Day-ahead wind and solar forecast") else ENTSOE_WINDOW_DAYS)
 
     def split(first: date, last: date, days: int) -> list[tuple[date, date]]:
         parts, cursor = [], first
@@ -7074,7 +7560,7 @@ def fetch_zone_weather(zone: str, start: Optional[date] = None, end: Optional[da
     else:
         url = OPEN_METEO_HISTORICAL_FORECAST_BASE if historical_forecast else OPEN_METEO_ARCHIVE_BASE
         params.update({"start_date": start.isoformat(), "end_date": end.isoformat()})
-    payload = (_json_get_fn or _json_get)(url, params=params)
+    payload = (_json_get_fn or partial(_json_get, timeout=WEATHER_ARCHIVE_TIMEOUT_SECONDS if not forecast else HTTP_TIMEOUT_SECONDS))(url, params=params)
     answers = payload if isinstance(payload, list) else [payload]
     per_point = []
     for answer in answers:
@@ -7091,6 +7577,20 @@ def fetch_zone_weather(zone: str, start: Optional[date] = None, end: Optional[da
     out["date"] = pd.to_datetime(out["date"])
     points_used = sum(p is not None for p in per_point[:land_count])
     return out.assign(zone=zone, points=points_used)[["zone", "date", "temperature", "hdd", "wind", "solar", "points", "wind_land", "wind_sea"]]
+
+
+def fetch_zone_weather_span(zone: str, start: date, end: date, wait: Callable[[float], None] = sleep, piece_days: int = 90, **kwargs) -> pd.DataFrame:
+    """fetch_zone_weather over a long span, 90 days a request with a pause between: Open-Meteo weighs a request by points and
+    days, and a zone's full history in one (over 1,000 calls' worth for France's 30 points) would pass its per-minute limit,
+    and take longer to answer than a request may wait."""
+    frames, cursor = [], start
+    while cursor <= end:
+        stop = min(cursor + timedelta(days=piece_days - 1), end)
+        if frames:
+            wait(30.0)
+        frames.append(fetch_zone_weather(zone, cursor, stop, **kwargs))
+        cursor = stop + timedelta(days=1)
+    return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
 
 
 def fetch_zone_ensemble(zone: str, api_key: str = "", _json_get_fn=None) -> pd.DataFrame:
@@ -7127,6 +7627,51 @@ def fetch_zone_ensemble(zone: str, api_key: str = "", _json_get_fn=None) -> pd.D
     out = pd.concat(frames, ignore_index=True)
     out["date"] = pd.to_datetime(out["date"])
     return out.assign(zone=zone)[["zone", "member", "date", "temperature", "wind_land", "wind_sea", "solar"]]
+
+
+def fetch_zone_previous_runs(zone: str, start: date, end: date, _json_get_fn=None, wait: Callable[[float], None] = sleep) -> tuple[pd.DataFrame, str]:
+    """A zone's daily weather as forecast some days before each day (FUND_PREVIOUS_RUNS), from Open-Meteo's past model runs,
+    over the outlook's points and averaged as the history is: what the outlook would have been given the morning it was made.
+
+    Requests go 30 days at a time, a little apart, since Open-Meteo weighs them by points, variables and days and answers
+    them slowly (France's 30 points took over a second a day in Nov 2026). A refusal for
+    the minute is waited out once. Returns what came back and, if a request failed, why: days fetched before it are kept, and
+    the next update carries on from them."""
+    points, kinds = _zone_points(zone, True, True)
+    suffixes = [f"_previous_day{k}" for k in FUND_PREVIOUS_RUNS]
+    frames, cursor, failure = [], start, ""
+    while cursor <= end and not failure:
+        stop = min(cursor + timedelta(days=29), end)
+        if frames:
+            wait(15.0)
+        payload = None
+        for attempt in (1, 2):
+            try:
+                payload = (_json_get_fn or partial(_json_get, timeout=WEATHER_ARCHIVE_TIMEOUT_SECONDS))(OPEN_METEO_PREVIOUS_RUNS_BASE, params={
+                    "latitude": ",".join(f"{lat:.2f}" for lat, _ in points), "longitude": ",".join(f"{lon:.2f}" for _, lon in points),
+                    "hourly": ",".join(v + s for s in suffixes for v in ("temperature_2m", "wind_speed_100m", "shortwave_radiation")),
+                    "timezone": ENTSOE_ZONES[zone]["timezone"], "start_date": cursor.isoformat(), "end_date": stop.isoformat()})
+                break
+            except Exception as exc:
+                if attempt == 1 and open_meteo_minute_limit(exc):
+                    wait(RATE_LIMIT_WAIT_SECONDS)
+                    continue
+                failure = str(exc)
+                break
+        if payload is None:
+            break
+        hourly_sets = [a.get("hourly", {}) if isinstance(a, dict) else {} for a in (payload if isinstance(payload, list) else [payload])]
+        for back, suffix in zip(FUND_PREVIOUS_RUNS, suffixes):
+            per_point = [_hourly_frame(h, suffix) if h.get("time") else None for h in hourly_sets]
+            means = _daily_zone_means(per_point, kinds[:len(per_point)], len(ZONE_WEATHER_POINTS[zone]) // 2)
+            if not means.empty:
+                frames.append(means.reset_index().rename(columns={"index": "date"}).assign(back=back))
+        cursor = stop + timedelta(days=1)
+    if not frames:
+        return pd.DataFrame(columns=["zone", "back", "date", "temperature", "wind_land", "wind_sea", "solar"]), failure or "Open-Meteo returned no past forecasts."
+    out = pd.concat(frames, ignore_index=True)
+    out["date"] = pd.to_datetime(out["date"])
+    return out.assign(zone=zone)[["zone", "back", "date", "temperature", "wind_land", "wind_sea", "solar"]], failure
 
 
 OPEN_METEO_PREVIOUS_RUNS_BASE = "https://previous-runs-api.open-meteo.com/v1/forecast"
@@ -7435,11 +7980,15 @@ def _http_get_bytes(url: str, params: Optional[dict] = None, headers: Optional[d
                     raise RuntimeError("API response exceeded the 20 MB safety limit. Narrow the requested dates or filters.")
                 return (_gunzip_limited(body) if encoding == "gzip" else body), content_type
         except HTTPError as exc:
-            # Busy or briefly failing servers often recover, so these get one more try. Open-Meteo's limit is per minute:
-            # a retry within the minute fails too, and waiting the minute out would hold up the whole update, so it isn't retried.
+            # Busy or briefly failing servers often recover, so these get one more try. Open-Meteo limits requests per minute,
+            # hour and day: a retry within the minute fails too, and waiting the minute out would hold up the whole update, so
+            # it isn't retried. Its answer says which limit was reached, and the message says when to try again.
             if exc.code == 429 and (target.hostname or "").endswith("open-meteo.com"):
-                raise ProviderHTTPError("Open-Meteo's per-minute request limit was reached. The weather already held is kept; "
-                                        "select Update market data again in a minute.", 429, b"") from None
+                try:
+                    detail = exc.read(2048)
+                except Exception:
+                    detail = b""
+                raise ProviderHTTPError(open_meteo_limit_message(detail), 429, detail) from None
             if attempt == 1 and exc.code in RETRY_HTTP_CODES:
                 sleep(_retry_wait(exc, target.hostname or ""))
                 continue
@@ -7466,6 +8015,26 @@ def _http_get_bytes(url: str, params: Optional[dict] = None, headers: Optional[d
 
 
 RATE_LIMIT_WAIT_SECONDS = 61.0   # Open-Meteo counts requests per minute: a refused request succeeds once the minute has passed
+
+
+def open_meteo_limit_message(body: bytes) -> str:
+    """What to tell the user when Open-Meteo refuses a request (HTTP 429), from the reason in its answer: its free service
+    limits requests per minute, per hour and per day, and only the first passes in a minute."""
+    try:
+        reason = str(json.loads(body.decode("utf-8", "replace")).get("reason", ""))
+    except Exception:
+        reason = ""
+    held = "The weather already held is kept; "
+    if "daily" in reason.casefold():
+        return held + "Open-Meteo's daily request limit was reached. Select Update market data again tomorrow (the limit resets at midnight UTC)."
+    if "hourly" in reason.casefold():
+        return held + "Open-Meteo's hourly request limit was reached. Select Update market data again in an hour."
+    return held + "Open-Meteo's per-minute request limit was reached. Select Update market data again in a minute."
+
+
+def open_meteo_minute_limit(exc: BaseException) -> bool:
+    """A refusal that passes within the minute, as opposed to the hourly or daily limit."""
+    return isinstance(exc, ProviderHTTPError) and exc.status == 429 and "per-minute" in str(exc)
 
 
 def _retry_wait(exc: HTTPError, host: str) -> float:
@@ -8501,7 +9070,8 @@ NAV_SECTIONS = {
                             ":material/factory:  Asset Valuation"],
     "Positions and risk": [":material/menu_book:  Trading Book & MtM", ":material/calendar_today:  Daily P&L", ":material/shield:  Risk & Exposure",
                            ":material/verified_user:  Hedge Advisor", ":material/local_shipping:  Physical Operations"],
-    "Data and controls": [":material/cable:  Live Data Integrations", ":material/tune:  Data & Assumptions", ":material/rule:  Model Validation"],
+    "Data and controls": [":material/cable:  Live Data Integrations", ":material/tune:  Data & Assumptions", ":material/rule:  Model Validation",
+                          ":material/fact_check:  Forecast Accuracy"],
 }
 ALL_NAV_ITEMS = [label for labels in NAV_SECTIONS.values() for label in labels]
 DEFAULT_NAV_ITEM = ALL_NAV_ITEMS[0]
@@ -8714,7 +9284,7 @@ def missing_keys_text() -> str:
 # =============================================================================
 UPDATE_DEFAULT_ZONES = ("France", "Germany-Luxembourg")
 PRICE_HISTORY_DAYS = EPF_HISTORY_DAYS   # prices and load forecasts: two years before the price forecast's VALIDATION and TEST
-FORECAST_HISTORY_DAYS = 300             # ENTSO-E's wind and solar forecasts, for the fundamentals outlook
+FORECAST_HISTORY_DAYS = (date.today() - GAS_BALANCE_START).days + 30   # ENTSO-E's wind and solar forecasts: the outlook, and gas burnt for power since the gas balance starts
 STALE_HOURS = {"tradingview": 1.0, "prices": 6.0, "fundamentals": 6.0, "weather": 3.0, "fx": 12.0, "normals": 24.0 * 30.0, "power_weather": 72.0, "ensemble": 6.0, "holidays": 24.0 * 7}
 KEEP_DAYS = {"prices": EPF_HISTORY_DAYS + 30, "load": 90, "generation": 90, "lng": (date.today() - GAS_BALANCE_START).days + 60}
 MAX_UPDATE_WORKERS = 16         # every source of a morning update starts at once; ENTSO-E is capped on its own (ENTSOE_MAX_CONCURRENT)
@@ -8948,18 +9518,19 @@ def plan_update(force=True, today: Optional[date] = None) -> list[UpdateTask]:
                     source: Optional[str] = None, target: Optional[str] = None, variant: Optional[str] = None) -> None:
         name = variant or zone
         full_key = f"{store_key}|{name}"
-        if not _needs_update(full_key, kind, force):
+        held = _held_frame(full_key)
+        # Prices, load forecasts and wind and solar forecasts held for less than their models need are extended once, even when
+        # fetched recently or nothing new is published: otherwise the extension waits for the next publication.
+        extendable = store_key in ("entsoe_price", "entsoe_load_forecast", "entsoe_renewable_forecast") and held is not None
+        earliest = pd.to_datetime(held["timestamp"], errors="coerce", utc=True).min() if extendable else pd.NaT
+        short = extendable and pd.notna(earliest) and earliest.date() > today - timedelta(days=first_days - 35)
+        if not short and not _needs_update(full_key, kind, force):
             return
         schedule = {"entsoe_price": "prices", "entsoe_load_forecast": "load_forecast", "entsoe_renewable_forecast": "renewable_forecast"}.get(store_key)
-        if schedule and _held_frame(full_key) is not None and _nothing_new(full_key, schedule, force):
+        if not short and schedule and held is not None and _nothing_new(full_key, schedule, force):
             return
-        held = _held_frame(full_key)
-        start = incremental_start(held, "timestamp", first_days, 2, today)
-        # Prices and load forecasts held for less than the price forecast's test needs are extended once.
-        if store_key in ("entsoe_price", "entsoe_load_forecast") and held is not None:
-            earliest = pd.to_datetime(held["timestamp"], errors="coerce", utc=True).min()
-            if pd.notna(earliest) and earliest.date() > today - timedelta(days=first_days - 35):
-                start = today - timedelta(days=first_days)
+        start = today - timedelta(days=first_days) if short else incremental_start(held, "timestamp", first_days, 2, today)
+        if extendable:
             start = min(start, first_gap_day(held, "timestamp") or start)     # and a recent hole is asked for again
         metadata = {"zone": zone}
         if source:
@@ -9040,6 +9611,21 @@ def plan_update(force=True, today: Optional[date] = None) -> list[UpdateTask]:
             _stored_live_item("gas_basket_ensemble", "ECMWF weather scenarios for EU gas demand", frame, {"model": OPEN_METEO_ENSEMBLE_MODEL})
             return f"{frame['member'].nunique()} scenarios to {pd.to_datetime(frame['date']).max():%d %b}"
         tasks.append(UpdateTask("Weather scenarios for EU gas demand", lambda: fetch_gas_basket_ensemble(keys["open_meteo"]), apply_basket_ensemble, lane="open_meteo"))
+    basket_runs = _held_frame("gas_basket_previous")
+    runs_reach = pd.to_datetime(basket_runs["date"]).max() if basket_runs is not None and len(basket_runs) else pd.NaT
+    if _needs_update("gas_basket_previous", "power_weather", False) or pd.isna(runs_reach) or runs_reach.date() < today - timedelta(days=3):
+        # The basket's weather as forecast each morning, so Forecast Accuracy can test EU gas demand with the weather's own error in.
+        runs_start = max(EPF_WEATHER_START, incremental_start(basket_runs, "date", FUND_PREVIOUS_DAYS, 2, today))
+        def fetch_basket_runs() -> tuple[pd.DataFrame, str]:
+            return fetch_basket_previous_runs(runs_start, today - timedelta(days=1))
+        def apply_basket_runs(outcome: tuple) -> str:
+            frame, failure = outcome
+            if frame.empty:
+                raise RuntimeError(failure or "No past forecasts came back.")
+            merged = store_observations("gas_basket_previous", "Past weather forecasts for EU gas demand", frame,
+                                        {"cities": list(GAS_BASKET), "runs": list(FUND_PREVIOUS_RUNS)}, ("date", "back"), "date")
+            return f"{pd.to_datetime(merged['date']).nunique():,} days held" + (f". Stopped early: {failure}" if failure else "")
+        tasks.append(UpdateTask("Past weather forecasts for EU gas demand", fetch_basket_runs, apply_basket_runs, lane="open_meteo"))
     flow_item = st.session_state.get("live_data", {}).get("entsog_flow")
     if isinstance(flow_item, dict) and flow_item.get("metadata", {}).get("point_direction") and _needs_update("entsog_flow", "fundamentals", force):
         point, indicator = flow_item["metadata"]["point_direction"], flow_item["metadata"].get("indicator", "Physical Flow")
@@ -9093,9 +9679,11 @@ def plan_update(force=True, today: Optional[date] = None) -> list[UpdateTask]:
         tasks.append(UpdateTask("Weather for the price forecast", fetch_epf_history, apply_epf_history, lane="open_meteo"))
     tasks.extend(fundamentals_tasks(force, today, keys, grid_zones))
     held_auctions = _live_dataset_frame("eex_eua_auctions")
-    auction_age = (today - pd.Timestamp(held_auctions["date"].iloc[-1]).date()).days if not held_auctions.empty and "date" in held_auctions.columns else None
+    # Dates saved come back as text and new ones arrive as dates, so they are read as dates before comparing (a second update crashed).
+    auction_days = pd.to_datetime(held_auctions["date"], errors="coerce") if not held_auctions.empty and "date" in held_auctions.columns else pd.Series(dtype="datetime64[ns]")
+    auction_age = (today - auction_days.max().date()).days if auction_days.notna().any() else None
     first_year = (today - timedelta(days=EPF_HISTORY_DAYS)).year
-    short = held_auctions.empty or "date" not in held_auctions.columns or pd.Timestamp(held_auctions["date"].min()).year > first_year
+    short = not auction_days.notna().any() or auction_days.min().year > first_year
     if short or (force and not (auction_age is not None and _nothing_new("eex_eua_auctions", "auctions", force))) or (auction_age >= 1 and _needs_update("eex_eua_auctions", "prices", False)):
         def apply_auctions(frame: pd.DataFrame) -> str:
             merged = store_observations("eex_eua_auctions", "EEX EUA primary auction prices", frame, {"source": "EEX public auction report"}, ("date",), "date")
@@ -9560,33 +10148,82 @@ def fundamentals_tasks(force: bool, today: date, keys: dict, zones: Sequence[str
             return f"{rows['date'].nunique():,} days held" + (f", {frame['date'].nunique() if not frame.empty else 0:,} fetched" if span else "")
         tasks.append(UpdateTask(f"Output history for the outlook, {zone}", fetch_history, apply_history, span[0] if span else None))
     held_item = st.session_state.get("live_data", {}).get("fund_weather_history") or {}
-    old_points = bool(held_item) and (held_item.get("metadata") or {}).get("version") != FUND_WEATHER_VERSION
+    held_versions = fund_weather_versions(held_item.get("metadata")) if held_item else {}
+    old_points = [zone for zone in zones if held_item and held_versions.get(zone) != FUND_WEATHER_VERSIONS.get(zone)]
     if zones and (_needs_update("fund_weather_history", "power_weather", False) or old_points):
-        # Weather kept under an older set of points would mix two definitions of wind and sun, so it is fetched again.
-        held = None if old_points else _held_frame("fund_weather_history")
+        # Weather kept under an older set of points would mix two definitions of wind and sun, so that zone's is fetched again.
+        held = _held_frame("fund_weather_history")
         end = today - timedelta(days=1)
-        def fetch_weather_history() -> tuple[pd.DataFrame, list[str]]:
-            frames, failures = [], []
+        def fetch_weather_history() -> tuple[pd.DataFrame, list[str], list[str]]:
+            frames, failures, fetched = [], [], []
             for zone in zones:
-                part = held.loc[held["zone"].eq(zone)] if held is not None and "zone" in held.columns else None
+                part = held.loc[held["zone"].eq(zone)] if held is not None and "zone" in held.columns and zone not in old_points else None
                 start = incremental_start(part if part is not None and not part.empty else None, "date", GAS_DEMAND_HISTORY_DAYS if zone == "Germany-Luxembourg" else FUND_HISTORY_DAYS, 3, today)
                 if start > end:
                     continue
                 try:
-                    frames.append(fetch_zone_weather(zone, start, end, historical_forecast=True, with_sea=True, extended=True))
+                    frames.append(fetch_zone_weather_span(zone, start, end, historical_forecast=True, with_sea=True, extended=True))
+                    fetched.append(zone)
                 except Exception as exc:
                     failures.append(f"{zone}: {exc}")
-            return (pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()), failures
+            return (pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()), failures, fetched
         def apply_weather_history(outcome: tuple) -> str:
-            frame, failures = outcome
+            frame, failures, fetched = outcome
             if frame.empty and failures:
                 raise RuntimeError("; ".join(failures))
-            if old_points and not frame.empty:
-                st.session_state["live_data"].pop("fund_weather_history", None)
-            merged = store_observations("fund_weather_history", "Past weather as the forecast models saw it", frame, {"zones": zones, "version": FUND_WEATHER_VERSION},
+            versions = {zone: held_versions.get(zone) for zone in FUND_WEATHER_VERSIONS} if held_item else {}
+            versions.update({zone: FUND_WEATHER_VERSIONS[zone] for zone in fetched})
+            renewed = [zone for zone in old_points if zone in fetched]
+            if renewed and held is not None and "zone" in held.columns:
+                # The zone fetched again under its new points replaces what was kept under the old ones.
+                st.session_state["live_data"]["fund_weather_history"]["data"] = held.loc[~held["zone"].isin(renewed)].reset_index(drop=True)
+            merged = store_observations("fund_weather_history", "Past weather as the forecast models saw it", frame, {"zones": zones, "versions": versions},
                                         ("date", "zone"), "date", GAS_DEMAND_HISTORY_DAYS + 30) if not frame.empty else held
-            return f"{len(frame):,} new days, {0 if merged is None else len(merged):,} held" + (f". Failed: {'; '.join(failures)}" if failures else "")
+            return f"{len(frame):,} new days, {0 if merged is None else len(merged):,} held" + (f" ({', '.join(renewed)} fetched again for new weather points)" if renewed else "") \
+                + (f". Failed: {'; '.join(failures)}" if failures else "")
         tasks.append(UpdateTask("Weather history for the outlook", fetch_weather_history, apply_weather_history, lane="open_meteo"))
+    held_previous = st.session_state.get("live_data", {}).get("fund_weather_previous") or {}
+    previous_meta = held_previous.get("metadata") or {}
+    previous_versions = fund_weather_versions(previous_meta) if held_previous else {}
+    old_previous = [zone for zone in zones if previous_versions.get(zone) != FUND_WEATHER_VERSIONS.get(zone) or list(previous_meta.get("runs") or []) != list(FUND_PREVIOUS_RUNS)]
+    held_runs = _held_frame("fund_weather_previous")
+    reach = lambda zone: pd.to_datetime(held_runs.loc[held_runs["zone"].eq(zone), "date"]).max() if held_runs is not None and "zone" in held_runs.columns else pd.NaT
+    # A fill cut short (a timeout, a limit) carries on at the next update rather than waiting for the day's refresh.
+    behind = [zone for zone in zones if pd.isna(reach(zone)) or reach(zone).date() < today - timedelta(days=3)]
+    if zones and (_needs_update("fund_weather_previous", "power_weather", False) or old_previous or behind):
+        # The weather the outlook would have been given each morning, so its test includes the weather forecast's error.
+        end = today - timedelta(days=1)
+        def fetch_previous_weather() -> tuple[pd.DataFrame, list[str], list[str]]:
+            frames, failures, fetched = [], [], []
+            for zone in zones:
+                part = held_runs.loc[held_runs["zone"].eq(zone)] if held_runs is not None and zone not in old_previous else None
+                start = max(EPF_WEATHER_START, incremental_start(part if part is not None and not part.empty else None, "date", FUND_PREVIOUS_DAYS, 2, today))
+                if start > end:
+                    continue
+                frame, failure = fetch_zone_previous_runs(zone, start, end)
+                if not frame.empty:
+                    frames.append(frame)
+                    fetched.append(zone)
+                if failure:
+                    failures.append(f"{zone}: {failure}")
+            return (pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()), failures, fetched
+        def apply_previous_weather(outcome: tuple) -> str:
+            frame, failures, fetched = outcome
+            if frame.empty and failures:
+                raise RuntimeError("; ".join(failures))
+            versions = {zone: previous_versions.get(zone) for zone in FUND_WEATHER_VERSIONS}
+            versions.update({zone: FUND_WEATHER_VERSIONS[zone] for zone in fetched})
+            renewed = [zone for zone in old_previous if zone in fetched]
+            kept = held_runs
+            if kept is not None and (renewed or list(previous_meta.get("runs") or []) != list(FUND_PREVIOUS_RUNS)):
+                kept = kept.loc[~kept["zone"].isin(renewed)].reset_index(drop=True) if list(previous_meta.get("runs") or []) == list(FUND_PREVIOUS_RUNS) else None
+            merged = merge_observations(kept, frame, ("date", "zone", "back"), "date", FUND_PREVIOUS_DAYS + 20) if not frame.empty else kept
+            if merged is None or merged.empty:
+                return "Nothing new to fetch"
+            _stored_live_item("fund_weather_previous", "Past weather forecasts for the outlook's test", merged,
+                              {"zones": zones, "versions": versions, "runs": list(FUND_PREVIOUS_RUNS)})
+            return f"{len(frame):,} new rows, {0 if merged is None else merged['date'].nunique():,} days held" + (f". Failed: {'; '.join(failures)}" if failures else "")
+        tasks.append(UpdateTask("Past weather forecasts for the outlook", fetch_previous_weather, apply_previous_weather, lane="open_meteo"))
     if zones and _needs_update("fund_weather_forecast", "weather", force):
         def fetch_weather_ahead() -> tuple[pd.DataFrame, list[str]]:
             frames, failures = [], []
@@ -9844,6 +10481,8 @@ def src_outlook() -> list:
     out.append(("real", f"Daily output (ENTSO-E or Energy-Charts), {days} days") if days else ("missing", "Daily output history"))
     out.append(("real", "Open-Meteo 16-day forecast") if not _live_dataset_frame("fund_weather_forecast").empty else ("missing", "Open-Meteo 16-day forecast"))
     out.append(("real", "ECMWF scenarios") if not _live_dataset_frame("fund_weather_ensemble").empty else ("missing", "ECMWF scenarios"))
+    past = _live_dataset_frame("fund_weather_previous")
+    out.append(("real", f"Open-Meteo past forecasts, {past['date'].nunique()} days") if not past.empty and "date" in past.columns else ("missing", "Open-Meteo past forecasts (for the test)"))
     last = _latest(_live_dataset_frame("the_gas_consumption"), ("gas_day",))
     out.append(("real", f"THE gas use to {last:%d %b}") if last else ("missing", "THE gas use"))
     out.append(("real", "ENTSO-E nuclear outage notices") if not _live_dataset_frame("entsoe_outages|France").empty else ("missing", "ENTSO-E nuclear outage notices"))
@@ -9942,6 +10581,7 @@ PAGE_SOURCES = {
     "Live Data Integrations": lambda: src_spot() + src_power_system() + src_storage() + src_lng() + src_weather() + src_fx(),
     "Data & Assumptions": lambda: src_curves(ALL_PRICED) + src_fx(),
     "Model Validation": lambda: [("info", "Built-in test data, not market prices")],
+    "Forecast Accuracy": lambda: src_spot() + src_forecasts() + src_outlook() + src_storage(),
 }
 SOURCE_LABELS = {"real": "Real", "part": "Part real", "demo": "Demo", "old": "Old", "missing": "Not loaded", "user": "Yours", "info": "Note"}
 
@@ -10711,7 +11351,14 @@ def _demo_live(rng: np.random.Generator, today: date, paths: dict) -> dict:
     put("weather_archive", "Open-Meteo daily temperature history", archive, {"years": 10})
     zones = ["France", "Germany-Luxembourg"]
     f_hist = pd.date_range(today - timedelta(days=FUND_KEEP_DAYS), today - timedelta(days=1), freq="D")
-    put("fund_weather_history", "Weather across each zone for the outlook", pd.concat([_fund_weather_rows(weather, z, f_hist) for z in zones]), {"version": FUND_WEATHER_VERSION})
+    put("fund_weather_history", "Weather across each zone for the outlook", pd.concat([_fund_weather_rows(weather, z, f_hist) for z in zones]),
+        {"versions": dict(FUND_WEATHER_VERSIONS)})
+    # Past forecasts as each run had them, with the errors a forecast that far out has, so the demo's test includes them.
+    f_prev = pd.date_range(today - timedelta(days=FUND_PREVIOUS_DAYS), today - timedelta(days=1), freq="D")
+    put("fund_weather_previous", "Past weather forecasts for the outlook's test",
+        pd.concat([_fund_weather_rows(weather, z, f_prev, rng, np.full(len(f_prev), float(back))).assign(back=back)
+                   for z in zones for back in FUND_PREVIOUS_RUNS], ignore_index=True),
+        {"versions": dict(FUND_WEATHER_VERSIONS), "runs": list(FUND_PREVIOUS_RUNS)})
     f_fc = pd.date_range(today - timedelta(days=3), today + timedelta(days=FUND_OUTLOOK_DAYS), freq="D")
     lead = np.clip(np.array([d.toordinal() - today.toordinal() for d in f_fc.date], dtype=float), 0, None)
     forecast = pd.concat([_fund_weather_rows(weather, z, f_fc, rng, lead) for z in zones])
@@ -11049,7 +11696,7 @@ def fetch_energy_charts_daily(zone: str, start: date, end: date, _json_get_fn: O
 # Made by build_builtin_history() from the free sources the app itself uses, and kept current by the normal update.
 BUILTIN_HISTORY_MADE = "2026-11-16"
 BUILTIN_HISTORY_NOTE = "Sources: daily demand and output from Energy-Charts (Fraunhofer ISE, CC BY 4.0, from ENTSO-E and SMARD data); past weather from the Open-Meteo archive (CC BY 4.0); holidays from OpenHolidays (ODbL). German gas use isn't included: Trading Hub Europe's data interface was out of service when this was built."
-BUILTIN_HISTORY = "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"
+BUILTIN_HISTORY = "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"
 BUILTIN_KEYS = ("fund_daily|France", "fund_daily|Germany-Luxembourg", "fund_weather_history", "the_gas_consumption", "holidays")
 _BUILTIN_DATES = {"fund_weather_history": ("date",), "the_gas_consumption": ("gas_day",), "holidays": ("start", "end")}
 
@@ -11142,9 +11789,9 @@ def build_builtin_history(today: Optional[date] = None, zones: Sequence[str] = (
     for zone in zones:
         frame = fetch_energy_charts_daily(zone, today - timedelta(days=FUND_KEEP_DAYS), end)
         items[f"fund_daily|{zone}"] = (f"Daily output and demand, {zone}", {"zone": zone, "source": ENERGY_CHARTS_SOURCE}, frame)
-    weather = [fetch_zone_weather(zone, today - timedelta(days=GAS_DEMAND_HISTORY_DAYS if zone == "Germany-Luxembourg" else FUND_HISTORY_DAYS), end,
-                                  historical_forecast=True, with_sea=True, extended=True) for zone in zones]
-    items["fund_weather_history"] = ("Past weather as the forecast models saw it", {"zones": list(zones), "version": FUND_WEATHER_VERSION},
+    weather = [fetch_zone_weather_span(zone, today - timedelta(days=GAS_DEMAND_HISTORY_DAYS if zone == "Germany-Luxembourg" else FUND_HISTORY_DAYS), end,
+                                       historical_forecast=True, with_sea=True, extended=True) for zone in zones]
+    items["fund_weather_history"] = ("Past weather as the forecast models saw it", {"zones": list(zones), "versions": {z: FUND_WEATHER_VERSIONS[z] for z in zones}},
                                      pd.concat(weather, ignore_index=True))
     items["the_gas_consumption"] = ("German gas consumption, Trading Hub Europe", {"source": "Trading Hub Europe"},
                                     fetch_the_consumption(today - timedelta(days=GAS_DEMAND_HISTORY_DAYS), today))
@@ -11519,7 +12166,8 @@ def run_model_validation(current_trades: pd.DataFrame, current_curves: dict[str,
     def check_navigation_registry() -> str:
         pages = set(NAV_TO_PAGE.values())
         required = {"Market Overview", "Forward Curves", "OTC Quote Builder", "Trading Book & MtM", "Daily P&L", "Risk & Exposure",
-                    "Physical Operations", "Market Fundamentals", "Fundamentals Outlook", "Power Spot", "Spreads & Margins", "Market Read", "Hedge Advisor", "Live Data Integrations", "Model Validation", "Data & Assumptions"}
+                    "Physical Operations", "Market Fundamentals", "Fundamentals Outlook", "Power Spot", "Spreads & Margins", "Market Read", "Hedge Advisor", "Live Data Integrations", "Model Validation", "Data & Assumptions",
+                    "Forecast Accuracy"}
         missing = required - pages
         if missing:
             raise AssertionError(f"Navigation is missing page(s): {sorted(missing)}")
@@ -12778,6 +13426,130 @@ def run_model_validation(current_trades: pd.DataFrame, current_curves: dict[str,
             raise AssertionError("Demo prices must never score a read.")
         return "Wilson range, overlap count, weekday removal and verdicts match hand results. Always-bullish in a rising market shows no edge, and demo prices are never used."
 
+    def check_forecast_accuracy_scoring() -> str:
+        """Forecast Accuracy by hand: the yardsticks, the misses, a range's cover, and a DM test that allows for forecasts made
+        several days ahead overlapping."""
+        days = pd.date_range("2025-01-01", periods=200, freq="D")
+        rng = np.random.default_rng(7)
+        actual = pd.Series(500.0 + np.cumsum(rng.normal(0, 10, len(days))), index=days)     # steps of about 8 a day: yesterday misses by that
+        sticks = yardsticks(actual, 3)
+        assert_close(float(sticks["Last known day"].iloc[10]), float(actual.iloc[7]))
+        assert_close(float(sticks["Same weekday"].iloc[10]), float(actual.iloc[3]))
+        assert_close(float(sticks["Last 4 weeks"].iloc[40]), float(actual.iloc[10:38].mean()))
+        assert_close(float(yardsticks(actual, 8)["Same weekday"].iloc[20]), float(actual.iloc[6]))
+        row = accuracy_row(actual, actual + 2.0, 1, actual - 1.0, actual + 3.0)
+        if row["Days"] != 180 or row["From"] != days[20].date():
+            raise AssertionError(f"Scoring must start once every yardstick is known (day 21): {row['Days']} days from {row['From']}.")
+        assert_close(row["Miss"], 2.0)
+        assert_close(row["Bias"], 2.0)
+        assert_close(row["Range held"], 1.0)
+        assert_close(row["Miss %"], 2.0 / float(actual.iloc[20:].abs().mean()))
+        if not (row["Better by"] > 0.3 and row["DM p"] < 0.001):
+            raise AssertionError(f"A forecast 2 off beats a random walk's yardsticks clearly: better by {row['Better by']:.2f}, DM p {row['DM p']}.")
+        same = accuracy_row(actual, actual.shift(1), 1)
+        if same["Yardstick"] != "Last known day" or abs(same["Better by"]) > 1e-12:
+            raise AssertionError("A forecast that is the last known day must score exactly as that yardstick.")
+        detail = accuracy_detail(actual, actual + 2.0, 3, actual + 1.5, actual + 2.5)
+        if detail["For"].iloc[0] != days[-1].date() or detail["Data to"].iloc[0] != (days[-1] - pd.Timedelta(days=3)).date() \
+                or not np.allclose(detail["Miss"], 2.0) or detail["In range"].any():
+            raise AssertionError("Each forecast's row must show its day, the last day it could see, its miss and whether its range held.")
+        # Loss gaps that overlap over a week, as forecasts seven days ahead do: the lead-aware test must be less sure than a one-day one.
+        shocks = rng.normal(0, 1, 406)
+        gap = np.convolve(shocks - shocks.mean(), np.ones(7) / 7, mode="valid") - 0.04     # a small edge, known exactly
+        naive, aware = dm_lead_pvalue(gap, np.zeros(len(gap)), 1), dm_lead_pvalue(gap, np.zeros(len(gap)), 7)
+        if not aware > naive:
+            raise AssertionError(f"Overlapping forecasts must widen the DM test: p {aware:.4f} with the lead against {naive:.4f} without.")
+        loss, other = rng.gamma(2.0, 1.0, 120), rng.gamma(2.2, 1.0, 120)
+        assert_close(dm_lead_pvalue(loss, other, 1), dm_pvalue(loss[:, None], other[:, None]), 0.01)
+        return ("Yardsticks, misses, bias and range cover match a hand count; scoring starts once every yardstick is known; a forecast equal to the last known "
+                f"day scores exactly as it; a day ahead the DM test matches the price page's; forecasts overlapping over a week get a wider one (p {aware:.3f} against {naive:.3f}).")
+
+    def check_forecast_accuracy_no_lookahead() -> str:
+        """Every walk-forward behind Forecast Accuracy uses only what was known when the forecast would have been made."""
+        rng = np.random.default_rng(3)
+        X = rng.normal(0, 1, (400, 3))
+        y = X @ np.array([2.0, -1.0, 0.5]) + rng.normal(0, 0.3, 400)
+        changed = y.copy()
+        changed[300:] = rng.normal(50, 20, 100)
+        for lag in (1, 3, 8):
+            before, _ = _fund_walk(X, y, 200, 365, 120.0, lag=lag)
+            after, _ = _fund_walk(X, changed, 200, 365, 120.0, lag=lag)
+            if not np.allclose(before[:300 + lag], after[:300 + lag], equal_nan=True):
+                raise AssertionError(f"A forecast made {lag} days ahead changed when outcomes after its last known day did.")
+        if np.allclose(_fund_walk(X, changed, 200, 365, 120.0, lag=1)[0][300:310], _fund_walk(X, changed, 200, 365, 120.0, lag=8)[0][300:310]):
+            raise AssertionError("A longer lead must leave the newest days out of the fit.")
+        # EU gas demand on a known rule, past forecasts a little off: scrambling demand and weather after a day leaves every forecast made before it alone.
+        days = pd.date_range("2023-01-01", "2025-12-31", freq="D")
+        temperature = pd.Series(11.0 - 9.0 * np.cos(2 * np.pi * (days.day_of_year.to_numpy() - 20) / 365.25) + rng.normal(0, 2, len(days)), index=days)
+        demand = 9000.0 + 400.0 * np.clip(18.0 - temperature, 0, None) + rng.normal(0, 150, len(days))
+        recent = days[days >= "2025-06-01"]
+        previous = pd.concat([pd.DataFrame({"date": recent, "back": back, "temperature": temperature.reindex(recent).to_numpy() + rng.normal(0, 0.3 * back, len(recent))})
+                              for back in FUND_PREVIOUS_RUNS], ignore_index=True)
+        walked = gas_demand_walk(demand, temperature, previous, leads=(1, 3))
+        cut = pd.Timestamp("2025-10-01")
+        moved = gas_demand_walk(demand.where(demand.index < cut, rng.normal(3000, 500, len(days))), temperature.where(temperature.index < cut, temperature + 15.0),
+                                previous, leads=(1, 3))
+        for lead in (1, 3):
+            seen = walked[lead].index[walked[lead].index - pd.Timedelta(days=lead) < cut]
+            if len(seen) < 60 or not np.allclose(walked[lead].reindex(seen), moved[lead].reindex(seen)):
+                raise AssertionError(f"EU gas demand {lead} days ahead changed when demand or weather after its last known day did.")
+        miss = float((walked[1] - demand.reindex(walked[1].index)).abs().mean())
+        if not miss < 250.0:
+            raise AssertionError(f"On a known rule with past forecasts 0.3 C off, EU gas demand a day ahead should miss by about the noise (150): {miss:.0f}.")
+        # The winter projection replayed on past winters: changing storage and weather after a date leaves every replay from before it alone.
+        fill, hdd = _winter_fixture()
+        test = winter_accuracy(fill, hdd)
+        cut = pd.Timestamp("2023-12-15")
+        other = winter_accuracy(fill.where(fill.index < cut, fill * 0.7), hdd.where(hdd.index < cut, hdd + 5.0))
+        both = test.merge(other, on=["winter", "origin"], suffixes=("", "_other"))
+        early = both.loc[pd.to_datetime(both["origin"]) < cut]
+        if len(test) < 12 or early.empty or not np.allclose(early["model"], early["model_other"]) or not np.allclose(early["yardstick"], early["yardstick_other"]):
+            raise AssertionError("A winter replay changed when storage or weather after its start date did.")
+        march = test.loc[test["origin"].map(lambda d: d.month).eq(3)]
+        if march.empty or not float((march["model"] - march["actual"]).abs().mean()) < 3.0:
+            raise AssertionError("From 1 March, a month from the end, the winter replay must land close on a known rule.")
+        return (f"Walk-forward fits 1, 3 and 8 days ahead ignore outcomes after their last known day; EU gas demand forecasts made before a day don't move when "
+                f"demand and weather after it are scrambled, and miss by {miss:.0f} on a rule whose noise is 150; the winter replay from each date ignores what came after.")
+
+    def check_basket_previous_runs() -> str:
+        """Past forecasts for EU gas demand's cities: a month a request, every city weighted as the basket is, every run kept."""
+        calls, waits = [], []
+        def fake(url, params=None):
+            calls.append(dict(params))
+            start, end = date.fromisoformat(params["start_date"]), date.fromisoformat(params["end_date"])
+            times = [f"{(start + timedelta(days=d)).isoformat()}T{h:02d}:00" for d in range((end - start).days + 1) for h in range(24)]
+            return [{"hourly": {"time": times, **{f"temperature_2m_previous_day{back}": [float(i + back)] * len(times) for back in FUND_PREVIOUS_RUNS}}}
+                    for i, _ in enumerate(params["latitude"].split(","))]
+        frame, failure = fetch_basket_previous_runs(date(2026, 1, 1), date(2026, 2, 14), _json_get_fn=fake, wait=waits.append)
+        if failure or len(calls) != 2 or waits != [15.0] or len(calls[0]["latitude"].split(",")) != len(GAS_BASKET):
+            raise AssertionError(f"45 days must come in two requests for all {len(GAS_BASKET)} cities: {len(calls)} requests, waits {waits}.")
+        if sorted(frame["back"].unique()) != list(FUND_PREVIOUS_RUNS) or frame["date"].nunique() != 45:
+            raise AssertionError("Every run must be kept for every day.")
+        weights = np.array([v[2] for v in GAS_BASKET.values()])
+        assert_close(float(frame.loc[frame["back"].eq(4), "temperature"].iloc[0]), float((np.arange(len(weights)) + 4.0) @ weights / weights.sum()))
+        return f"45 days come in two requests for all {len(GAS_BASKET)} cities, each run kept for each day, the cities weighted by gas use as the basket is."
+
+    def check_adaptive_ranges() -> str:
+        """The price ranges' calibration: with no adaptive step it is the plain rolling quantile of past misses; with it, cover
+        recovers sooner when misses grow; and a day's range never moves when later prices do."""
+        rng = np.random.default_rng(5)
+        days = pd.date_range("2024-01-01", periods=600, freq="D")
+        noise = rng.normal(0, 1, (600, 24)) * np.where(np.arange(600) < 400, 10.0, 25.0)[:, None]      # misses grow 2.5 times on day 400
+        prices, zero = pd.DataFrame(noise, index=days), np.zeros((len(EPF_LEVELS), 600, 24))
+        plain, adaptive = calibrate(zero, prices, days, step=0.0), calibrate(zero, prices, days)
+        by_hand = pd.DataFrame(noise).shift(1).rolling(EPF_RESIDUAL_DAYS, min_periods=60).quantile(0.9).to_numpy()
+        if not np.allclose(plain[5], by_hand, equal_nan=True):
+            raise AssertionError("With no adaptive step the calibration must be the rolling quantile of past misses.")
+        cover = lambda q, rows: float(((noise[rows] >= q[1][rows]) & (noise[rows] <= q[5][rows])).mean())
+        calm, jump = cover(adaptive, slice(200, 400)), (cover(plain, slice(400, 500)), cover(adaptive, slice(400, 500)))
+        if not 0.77 <= calm <= 0.83 or not jump[1] >= jump[0] + 0.05:
+            raise AssertionError(f"80% ranges must hold about 80% in calm days ({calm:.2f}) and recover sooner after misses grow ({jump[1]:.2f} against {jump[0]:.2f}).")
+        moved = calibrate(zero, prices.mul(np.where(days < days[450], 1.0, 3.0), axis=0), days)
+        if not np.allclose(adaptive[:, :451], moved[:, :451], equal_nan=True):
+            raise AssertionError("A day's price range moved when prices after it changed.")
+        return (f"With no step the calibration is the plain rolling quantile; with it the 80% range holds {calm:.0%} on calm days and {jump[1]:.0%} in the 100 days "
+                f"after misses grow 2.5 times, against {jump[0]:.0%} without; changing later prices leaves every earlier range alone.")
+
     def check_track_no_lookahead() -> str:
         zone = "France"
         tz = ENTSOE_ZONES[zone]["timezone"]
@@ -12887,8 +13659,22 @@ def run_model_validation(current_trades: pd.DataFrame, current_curves: dict[str,
             raise AssertionError("Storage must take the difference between demand and supply less exports, day by day.")
         if not (np.all(p["low"] <= p["demand"] + 1e-6) and np.all(p["high"] >= p["demand"] - 1e-6) and p["high"][-1] > p["low"][-1]):
             raise AssertionError("The weather scenarios must give a range around the forecast, wider for colder and warmer ones.")
+        # Gas burnt for power: 35 GWh/d more per GW less wind in winter, 12 in summer. The model must find it.
+        wind = pd.Series(rng.uniform(5.0, 45.0, len(days)), index=days)
+        winter = days.month.isin([10, 11, 12, 1, 2, 3])
+        windy = truth - np.where(winter, 35.0, 12.0) * (wind.to_numpy() - 25.0)
+        daily2 = daily.copy()
+        daily2["Storage withdrawal"] = windy[:-12] - 5200.0
+        daily2["Implied demand"] = daily2[["Norway", "LNG", "Exports", "Storage withdrawal"]].sum(axis=1)
+        renewables = pd.DataFrame({"wind": wind, "solar": 2.0}, index=days)
+        with_wind = gas_projection(daily2, weather, ensemble, storage, renewables)
+        without = gas_projection(daily2, weather, ensemble, storage)
+        miss_wind, miss_none = np.abs(with_wind["demand"] - windy[-12:]).mean(), np.abs(without["demand"] - windy[-12:]).mean()
+        winter_effect = with_wind["wind_effect"][0] if with_wind.get("wind_effect") else np.nan
+        if not (miss_wind < miss_none and abs(winter_effect + 35.0) < 8.0):
+            raise AssertionError(f"With wind the model should find the 35 GWh/d per GW and miss less: effect {winter_effect:.1f}, misses {miss_wind:.0f} vs {miss_none:.0f}.")
         return (f"On a known rule the demand model misses by {miss:.0f} GWh/d (the noise is 150), storage follows demand less supply day by day, "
-                "and colder and warmer weather scenarios widen the range around the forecast.")
+                f"colder and warmer weather scenarios widen the range, and with wind it finds the {-winter_effect:.0f} GWh/d per GW of gas for power (set at 35).")
 
     def check_winter_projection() -> str:
         fill, hdd = _winter_fixture()
@@ -13584,6 +14370,116 @@ def run_model_validation(current_trades: pd.DataFrame, current_curves: dict[str,
                 f"demand {tests.loc[('load', 1), 'share']:.1%}, residual load {tests.loc[('residual', 1), 'share']:.1%}, all far better than the last known value. "
                 "Scenarios widen the ranges, and a 5 GW nuclear cut moves the gap by exactly 5 GW and raises gas-fired output.")
 
+    def check_fund_honest_test() -> str:
+        """The test uses the weather as forecast that morning, the corrections stay in bounds, and the ranges and the outlook's end follow."""
+        table, weather, design = _fund_synthetic(days=520, seed=5)
+        rng = np.random.default_rng(11)
+        span = weather.index[weather.index >= table.index.max() - pd.Timedelta(days=FUND_PREVIOUS_DAYS)]
+        previous = pd.concat([pd.DataFrame({"zone": "Germany-Luxembourg", "back": back, "date": span,
+                                            "temperature": weather["temperature"].reindex(span) + rng.normal(0, 0.6 * back, len(span)),
+                                            "wind_land": np.clip(weather["wind_land"].reindex(span) + rng.normal(0, 0.05 * back, len(span)), 0, 1),
+                                            "wind_sea": np.clip(weather["wind_sea"].reindex(span) + rng.normal(0, 0.05 * back, len(span)), 0, 1),
+                                            "solar": weather["solar"].reindex(span) * np.exp(rng.normal(0, 0.06 * back, len(span)))})
+                              for back in FUND_PREVIOUS_RUNS], ignore_index=True)
+        # Each lead reads the run made that morning, and heating's earlier days as known then.
+        for lead, back in ((1, 1), (2, 1), (3, 2), (5, 4), (8, 7)):
+            built = forecast_weather_design(design, weather, previous, lead)
+            day = span[-3]
+            assert_close(float(built.loc[day, "wind_land"]), float(previous.loc[previous["back"].eq(back) & previous["date"].eq(day), "wind_land"].iloc[0]))
+        built = forecast_weather_design(design, weather, previous, 1)
+        run1 = previous.loc[previous["back"].eq(1)].set_index("date")["temperature"]
+        blend = (6 * run1[day] + 3 * weather.loc[day - pd.Timedelta(days=1), "temperature"] + weather.loc[day - pd.Timedelta(days=2), "temperature"]) / 10
+        assert_close(float(built.loc[day, "hdd"]), max(15.5 - float(blend), 0.0), 1e-6)
+        plain = power_fundamentals("Germany-Luxembourg", table, weather)
+        out = power_fundamentals("Germany-Luxembourg", table, weather, previous=previous)
+        if plain["honest"] or not out["honest"] or out["honest_days"] < FUND_HONEST_MIN_DAYS:
+            raise AssertionError("The test may only say it used past forecasts when it held enough of them.")
+        tests = out["tests"].set_index(["target", "lead"])
+        far, near = tests.loc[("wind", 8)], tests.loc[("wind", 1)]
+        if not far["share"] > far["weather_known"] or not far["share"] > near["share"]:
+            raise AssertionError("With the weather as forecast, wind must miss more far out than with the weather as it turned out.")
+        if not all(0.0 <= v <= 0.95 for v in out["carry"].values()) or not all(0.0 <= w <= 1.0 for weights in out["pull"].values() for w in weights.values()):
+            raise AssertionError("The carried miss fades (0 to 0.95 a day) and the pull weights stay between 0 and 1.")
+        if set(out["pull"]) != {"wind", "gas"}:
+            raise AssertionError("Only wind and gas-fired output are pulled toward their recent average.")
+        width = lambda o, name: (o[f"{name}_high"] - o[f"{name}_low"]).to_numpy()
+        for name in ("wind", "solar", "residual"):
+            if name != "solar" and not (width(out["outlook"], name) >= width(plain["outlook"], name) - 1e-6).all():     # solar's floor at zero can clip either
+                raise AssertionError(f"The {name} range must cover the past forecasts' misses as well as the models' own.")
+            if not ((out["outlook"][f"{name}_low"] <= out["outlook"][name] + 1e-6) & (out["outlook"][name] <= out["outlook"][f"{name}_high"] + 1e-6)).all():
+                raise AssertionError(f"The {name} range must contain the central value.")
+        future = weather.index[weather.index > table.index.max()]
+        members = pd.concat([pd.DataFrame({"zone": "Germany-Luxembourg", "member": m, "date": future[:8], "temperature": weather["temperature"].reindex(future[:8]),
+                                           "wind_land": weather["wind_land"].reindex(future[:8]), "wind_sea": weather["wind_sea"].reindex(future[:8]),
+                                           "solar": weather["solar"].reindex(future[:8])}) for m in range(10)], ignore_index=True)
+        short = power_fundamentals("Germany-Luxembourg", table, weather, members, previous=previous)
+        if len(short["outlook"]) != 8 or not (short["outlook"]["scenarios"] == 10).all():
+            raise AssertionError("The outlook must stop on the last day the weather scenarios cover.")
+        return (f"Wind on made-up data missed {near['share']:.1%} a day ahead and {far['share']:.1%} eight days ahead with the weather as forecast "
+                f"(against {far['weather_known']:.1%} with the weather as it turned out); each lead reads the run made that morning, the corrections stay in bounds, "
+                "ranges cover the past forecasts' misses, and the outlook ends with the scenarios.")
+
+    def check_previous_runs_fetch() -> str:
+        """Past forecasts come a chunk at a time, a refusal for the minute is waited out once, a later failure keeps what came
+        back, Open-Meteo's limits get the right message, and a zone kept under older points is left out."""
+        calls, waits = [], []
+        def fake(url, params=None, refuse=None):
+            calls.append((url, dict(params)))
+            if refuse and refuse(len(calls)):
+                raise ProviderHTTPError(open_meteo_limit_message(refuse(len(calls))), 429)
+            start, end = date.fromisoformat(params["start_date"]), date.fromisoformat(params["end_date"])
+            times = [f"{(start + timedelta(days=d)).isoformat()}T{h:02d}:00" for d in range((end - start).days + 1) for h in range(24)]
+            hourly = {"time": times}
+            for back in FUND_PREVIOUS_RUNS:
+                hourly.update({f"temperature_2m_previous_day{back}": [float(back)] * len(times), f"wind_speed_100m_previous_day{back}": [36.0] * len(times),
+                               f"shortwave_radiation_previous_day{back}": [10.0 * back] * len(times)})
+            return [{"hourly": hourly} for _ in params["latitude"].split(",")]
+        frame, failure = fetch_zone_previous_runs("France", date(2026, 1, 1), date(2026, 3, 1), _json_get_fn=fake, wait=waits.append)
+        if failure or len(calls) != 2 or waits != [15.0] or calls[0][0] != OPEN_METEO_PREVIOUS_RUNS_BASE:
+            raise AssertionError(f"60 days must come in two requests, a little apart: {len(calls)} requests, waits {waits}.")
+        if len(calls[0][1]["latitude"].split(",")) != len(_zone_points("France", True, True)[0]):
+            raise AssertionError("Past forecasts must cover every point the outlook's weather does.")
+        if sorted(frame["back"].unique()) != list(FUND_PREVIOUS_RUNS) or frame["date"].nunique() != 60:
+            raise AssertionError("Every run must be kept for every day.")
+        assert_close(float(frame.loc[frame["back"].eq(4), "temperature"].iloc[0]), 4.0)
+        daily_limit = b'{"reason":"Daily API request limit exceeded. Please try again tomorrow.","error":true}'
+        minute_limit = b'{"reason":"Minutely API request limit exceeded. Please try again in one minute.","error":true}'
+        calls.clear(); waits.clear()
+        frame, failure = fetch_zone_previous_runs("France", date(2026, 1, 1), date(2026, 3, 1), _json_get_fn=lambda u, params=None: fake(u, params, lambda n: minute_limit if n == 1 else daily_limit if n == 3 else None), wait=waits.append)
+        if waits[:1] != [RATE_LIMIT_WAIT_SECONDS] or frame["date"].nunique() != 30 or "daily" not in failure:
+            raise AssertionError(f"The minute's limit is waited out once; a daily one stops with the days fetched kept ({frame['date'].nunique()} days, {failure}).")
+        if "tomorrow" not in open_meteo_limit_message(daily_limit) or "hour" not in open_meteo_limit_message(b'{"reason":"Hourly API request limit exceeded."}') \
+                or "minute" not in open_meteo_limit_message(minute_limit) or "minute" not in open_meteo_limit_message(b"not json"):
+            raise AssertionError("Each Open-Meteo limit must say when to try again.")
+        pieces, pauses = [], []
+        def fake_history(url, params=None):
+            pieces.append((params["start_date"], params["end_date"]))
+            start, end = date.fromisoformat(params["start_date"]), date.fromisoformat(params["end_date"])
+            times = [f"{(start + timedelta(days=d)).isoformat()}T{h:02d}:00" for d in range((end - start).days + 1) for h in range(24)]
+            hourly = {"time": times, "temperature_2m": [5.0] * len(times), "wind_speed_100m": [36.0] * len(times), "shortwave_radiation": [40.0] * len(times)}
+            return [{"hourly": hourly} for _ in params["latitude"].split(",")]
+        history = fetch_zone_weather_span("France", date(2025, 1, 1), date(2025, 10, 27), wait=pauses.append, historical_forecast=True, with_sea=True,
+                                          extended=True, _json_get_fn=fake_history)
+        if len(pieces) != 4 or pauses != [30.0, 30.0, 30.0] or history["date"].nunique() != 300:
+            raise AssertionError(f"A zone's long history must come 90 days a request, a little apart: {pieces}, pauses {pauses}.")
+        if fund_weather_versions({"version": 2}) != {z: 2 for z in FUND_WEATHER_VERSIONS} or fund_weather_versions({"versions": {"France": 3}}) != {"France": 3}:
+            raise AssertionError("Versions kept for all zones at once must be read as each zone's.")
+        held = {"fund_weather_history": {"label": "", "data": pd.DataFrame({"zone": ["France", "Germany-Luxembourg"], "date": pd.to_datetime(["2026-01-01"] * 2)}),
+                                         "metadata": {"version": 2}, "fetched_at": ""}}
+        before = st.session_state.get("live_data")
+        try:
+            st.session_state["live_data"] = held
+            kept = _current_points("fund_weather_history")
+        finally:
+            if before is None:
+                st.session_state.pop("live_data", None)
+            else:
+                st.session_state["live_data"] = before
+        if list(kept["zone"]) != [z for z in ("France", "Germany-Luxembourg") if FUND_WEATHER_VERSIONS[z] == 2]:
+            raise AssertionError("A zone kept under older points must be left out until it is fetched again.")
+        return (f"Past forecasts come {len(FUND_PREVIOUS_RUNS)} runs at a time over every outlook point, 30 days a request; a per-minute refusal is waited out once, "
+                "a daily one keeps the days already fetched and says to try tomorrow, and a zone kept under older points is left out.")
+
     def check_fund_gas_split() -> str:
         table, weather, design = _fund_synthetic(days=520, seed=6)
         rng = np.random.default_rng(11)
@@ -13798,7 +14694,7 @@ def run_model_validation(current_trades: pd.DataFrame, current_curves: dict[str,
             live = store.load_live_items()
             wanted = {"eex_eua_auctions", "entsoe_price", "entsoe_load", "entsoe_generation", "entsoe_load_forecast", "entsoe_renewable_forecast", "entsoe_flow",
                       "gie_agsi_history", "gie_alsi", "entsog_flow", "weather_daily", "weather_normals", "weather_archive",
-                      "tradingview_gas_front", "fund_daily", "fund_weather_history", "fund_weather_forecast",
+                      "tradingview_gas_front", "fund_daily", "fund_weather_history", "fund_weather_forecast", "fund_weather_previous",
                       "fund_weather_ensemble", "entsoe_outages", "holidays", "the_gas_consumption", "fund_outlook_record"}
             missing = sorted(n for n in wanted if not any(k == n or k.startswith(n + "|") for k in live))
             if missing:
@@ -13966,6 +14862,8 @@ def run_model_validation(current_trades: pd.DataFrame, current_curves: dict[str,
         ("Wind output, sea points and weather scenarios", "Fundamentals outlook", check_fund_weather_and_scenarios),
         ("German gas use from Trading Hub Europe", "Fundamentals outlook", check_the_consumption),
         ("Power models recover known effects", "Fundamentals outlook", check_fund_power_models),
+        ("Power outlook tested with the weather as forecast", "Fundamentals outlook", check_fund_honest_test),
+        ("Past weather forecasts, limits and points", "Fundamentals outlook", check_previous_runs_fetch),
         ("Gas demand split recovers known effects", "Fundamentals outlook", check_fund_gas_split),
         ("Output history and saved outlooks", "Fundamentals outlook", check_fund_history_and_record),
         ("Nuclear outage notices", "Fundamentals outlook", check_nuclear_outages),
@@ -13974,6 +14872,7 @@ def run_model_validation(current_trades: pd.DataFrame, current_curves: dict[str,
         ("Wind-farm and solar-park points", "Fundamentals outlook", check_outlook_points),
         ("Holidays and kinds of day", "Price forecast", check_estimate_calendar),
         ("Known answer recovered, leakage caught", "Price forecast", epf_self_checks),
+        ("Ranges adapt when misses grow, never to later prices", "Price forecast", check_adaptive_ranges),
         ("Weather across a zone in one request", "Live API integration", check_zone_weather_fetch),
         ("P&L drivers add up", "Daily P&L", check_pnl_drivers),
         ("Crisis replay by hand", "Risk", check_crisis_replay),
@@ -13985,6 +14884,9 @@ def run_model_validation(current_trades: pd.DataFrame, current_curves: dict[str,
         ("Old marks aren't saved as a new day", "Market data", check_curve_dates_and_gaps),
         ("Track record scoring by hand", "Track record", check_track_scoring),
         ("Track record can't see the future", "Track record", check_track_no_lookahead),
+        ("Forecast accuracy scoring by hand", "Forecast accuracy", check_forecast_accuracy_scoring),
+        ("Forecast accuracy can't see the future", "Forecast accuracy", check_forecast_accuracy_no_lookahead),
+        ("Past weather forecasts for EU gas demand", "Forecast accuracy", check_basket_previous_runs),
         ("Winter model recovers known effects", "Winter outlook", check_winter_model),
         ("Winter scenarios are ordered and dated", "Winter outlook", check_winter_projection),
         ("Gas balance: border points, duplicates and the identity", "Gas balance", check_gas_balance),
@@ -15399,10 +16301,23 @@ def gas_balance_daily() -> pd.DataFrame:
     return session_memo("gas_balance", (), lambda: gas_balance(_live_dataset_frame("gas_balance_flows"), _live_dataset_frame("gie_alsi"), _live_dataset_frame("gie_agsi_history")))
 
 
+def gas_renewables_inputs() -> tuple:
+    """German and French wind and solar: ENTSO-E's forecasts as held, and from the outlook's weather for later days and each scenario."""
+    def build() -> tuple:
+        frames = {zone: _live_dataset_frame(f"entsoe_renewable_forecast|{zone}") for zone in GAS_POWER_ZONES}
+        if any(frame.empty for frame in frames.values()):
+            return None, None, None
+        weather = pd.concat([_current_points("fund_weather_history"), _live_dataset_frame("fund_weather_forecast")], ignore_index=True)
+        ahead, scenarios = renewables_from_weather(frames, weather, _live_dataset_frame("fund_weather_ensemble"))
+        return entsoe_daily_renewables(frames), ahead, scenarios
+    return session_memo("gas_renewables", (), build)
+
+
 def render_gas_projection() -> None:
     st.subheader("The next 15 days")
     p = session_memo("gas_projection", (), lambda: gas_projection(gas_balance_daily(), _live_dataset_frame("gas_basket_weather"),
-                                                                   _live_dataset_frame("gas_basket_ensemble"), _live_dataset_frame("gie_agsi_history")))
+                                                                   _live_dataset_frame("gas_basket_ensemble"), _live_dataset_frame("gie_agsi_history"),
+                                                                   *gas_renewables_inputs()))
     if not p["ready"]:
         need_data_note(p["reason"])
         return
@@ -15437,11 +16352,18 @@ def render_gas_projection() -> None:
     fig.update_layout(title="EU gas demand: the last 60 days and the next 15, GWh/d", hovermode="x unified")
     chart(fig, 380)
     st.caption("Above the supply line, the difference comes out of storage; below it, it goes in.")
-    table(pd.DataFrame({"Gas day": [f"{d:%a %d %b}" for d in days], "Temperature, °C": np.round(p["temperature"], 1), "Demand, GWh/d": np.round(demand),
+    wind_note = ""
+    if p["renewables"] is not None:
+        winter, summer = p["wind_effect"]
+        wind_note = (f" Gas burnt for power moves with German and French wind and sun: each GW less wind adds about {-winter:,.0f} GWh/d of demand from "
+                     f"October to March and {-summer:,.0f} in summer. ENTSO-E's own forecast is used where it is out, the weather's after that.")
+    table(pd.DataFrame({"Gas day": [f"{d:%a %d %b}" for d in days], "Temperature, °C": np.round(p["temperature"], 1),
+                        **({"Wind + sun DE+FR, GW": np.round(p["renewables"].sum(axis=1).to_numpy(), 1)} if p["renewables"] is not None else {}),
+                        "Demand, GWh/d": np.round(demand),
                         **({"Range, GWh/d": [f"{lo:,.0f} to {hi:,.0f}" for lo, hi in zip(p["low"], p["high"])]} if ranged else {}),
                         "Supply less exports": round(p["net"]), "From storage": np.round(p["withdrawal"]), "Storage, % full": np.round(p["fill"], 1)}),
           height=37 * (len(days) + 1) + 3)
-    st.caption("Temperature is the average of Berlin, Milan, Paris, Madrid, Amsterdam, Vienna, Warsaw and Brussels, each weighted by its country's gas use.")
+    st.caption("Temperature is the average of Berlin, Milan, Paris, Madrid, Amsterdam, Vienna, Warsaw and Brussels, each weighted by its country's gas use." + wind_note)
     st.subheader("What if supply changes")
     c1, c2, c3 = st.columns(3)
     line = c1.selectbox("Supply from", [l for l in GAS_SHOCK_LINES if l in p["supply"]], key="gas_shock_line")
@@ -15748,6 +16670,7 @@ def epf_forecast(zone: str) -> dict:
         base_q = residual_quantiles(base.to_frame(), prices.mean(axis=1).to_frame())[:, :, 0]
         misses = (prices.mean(axis=1) - base).dropna()
         out = {"ready": True, "zone": zone, "name": name, "ranges": ranges, "card": card, "day": day, "last": last, "point": None,
+               "series": {"prices": prices, "forecasts": forecasts},     # every day as forecast, for Forecast Accuracy
                "latest_miss": float(misses.iloc[-1]) if len(misses) else np.nan,
                "unusual": bool(len(misses) > 60 and abs(misses.iloc[-1]) > misses.iloc[-183:-1].abs().quantile(0.9)),
                "inputs": [name for name in inputs.columns.get_level_values(0).unique() if day in inputs.index and np.isfinite(inputs.loc[day, name].to_numpy(float)).all()]}
@@ -15764,7 +16687,8 @@ def render_epf_scorecard(card: pd.DataFrame) -> None:
     table(card.assign(**{"DM p": card["DM p"].map(shown), "MCS p": card["MCS p"].map(shown), "Cover 80%": card["Cover 80%"] * 100, "Cover 90%": card["Cover 90%"] * 100}))
     st.caption(f"Each delivery day is forecast from what its auction could see at noon the day before, with each model refitted every day. Models were chosen on VALIDATION, "
                f"{EPF_VALID_START:%d %b %Y} to {EPF_TEST_START - pd.Timedelta(days=1):%d %b %Y}. TEST, {EPF_TEST_START:%d %b %Y} to "
-               f"{EPF_TEST_END - pd.Timedelta(days=1):%d %b %Y}, {'is sealed until the models are final' if EPF_TEST_SEALED else 'was frozen beforehand and scored once'}; "
+               f"{EPF_TEST_END - pd.Timedelta(days=1):%d %b %Y}, {'is sealed until the models are final' if EPF_TEST_SEALED else 'was frozen beforehand and scored once'} "
+               f"(the ranges were made adaptive on 28 Nov 2026 after it showed them too narrow, the change chosen on the years before it, so their cover there is no longer untouched); "
                f"days from {EPF_HOLDOUT_START:%d %b %Y} are the live record and the next untouched holdout. rMAE is the MAE over the seasonal naive's. The yardsticks' ranges come from their own past misses. "
                "DM p is the one-sided Diebold-Mariano p-value against the best other yardstick: below 0.05 means clearly better. "
                "MCS p is the chance the model belongs among the best of all those shown (model confidence set): below 0.1, it is beaten even allowing for luck.")
@@ -15847,7 +16771,9 @@ def render_next_day(zones: Sequence[str]) -> None:
                     f"refitted every {GBM_REFIT_DAYS} days and counts {GBM_WEIGHT:.0%} in the average with the method above, which beat that method in every year 2018 to 2025 "
                     "in both zones (by 17% in Germany and 13% in France).\n\n"
                     "**Ranges.** LightGBM learns the spread of the misses from the hour, the kind of day, the forecasts and recent misses, refitted weekly; each range is then moved "
-                    "by its own recent misses (conformal calibration), so an 80% range holds about 80%.\n\n"
+                    "by its own misses over the last half-year (conformal calibration), the level read off them adapting each day to how often the ranges have just held, "
+                    "so when prices turn more volatile the ranges widen within weeks. In the test year, when misses grew from September 2026, the fixed half-year version held "
+                    "only 75-76% of hours in its 80% range; the adaptive one 79%.\n\n"
                     "**Only what the auction knew.** ENTSO-E's wind and solar forecast for the day itself is left out because the one it publishes is the 18:00 snapshot, after the "
                     "auction; older days' are used only to turn weather into MW. Weather comes from Open-Meteo's archive of past model runs, the run two days before each hour, for past "
                     "days and tomorrow alike. Each was tested against simpler methods and kept only where clearly better: a merit-order model, averaging several windows and a "
@@ -16442,15 +17368,36 @@ def fund_table(zone: str) -> pd.DataFrame:
         _live_dataset_frame(f"entsoe_load_forecast|{zone}"), _live_dataset_frame(f"entsoe_renewable_forecast|{zone}"), zone))
 
 
+def _current_points(key: str, zone: Optional[str] = None) -> pd.DataFrame:
+    """A kept weather dataset, without a zone (any zone, if none is named) whose rows came from an older set of points:
+    mixing the two would mix two definitions of wind and sun. That zone waits for the next update to fetch it again."""
+    frame = _live_dataset_frame(key)
+    if frame.empty or "zone" not in frame.columns:
+        return frame
+    versions = fund_weather_versions(_live_item_meta(key))
+    stale = [z for z in ([zone] if zone else FUND_WEATHER_VERSIONS) if versions.get(z) != FUND_WEATHER_VERSIONS.get(z)]
+    return frame.loc[~frame["zone"].isin(stale)] if stale else frame
+
+
 def fund_weather(zone: str) -> pd.DataFrame:
     return session_memo(f"fund_weather|{zone}", (),
-                        lambda: fundamentals_weather(_live_dataset_frame("fund_weather_history"), _live_dataset_frame("fund_weather_forecast"), zone))
+                        lambda: fundamentals_weather(_current_points("fund_weather_history", zone), _live_dataset_frame("fund_weather_forecast"), zone))
+
+
+def fund_previous(zone: str) -> Optional[pd.DataFrame]:
+    """The zone's past weather forecasts, by run, if held under the current points."""
+    frame = _current_points("fund_weather_previous", zone)
+    if frame.empty or list(_live_item_meta("fund_weather_previous").get("runs") or []) != list(FUND_PREVIOUS_RUNS):
+        return None
+    frame = frame.loc[frame["zone"].eq(zone)]
+    return frame if not frame.empty else None
 
 
 def fund_power(zone: str, nuclear_shift_mw: float = 0.0) -> dict:
     return session_memo(f"fund_power|{zone}|{nuclear_shift_mw:.0f}", (),
                         lambda: power_fundamentals(zone, fund_table(zone), fund_weather(zone), _live_dataset_frame("fund_weather_ensemble"), nuclear_shift_mw,
-                                                   holidays=_live_dataset_frame("holidays"), outages=_live_dataset_frame(f"entsoe_outages|{zone}")))
+                                                   holidays=_live_dataset_frame("holidays"), outages=_live_dataset_frame(f"entsoe_outages|{zone}"),
+                                                   previous=fund_previous(zone)))
 
 
 FUND_SOURCE_TEXT = {"Operator": "ENTSO-E forecast", "Combined": "ENTSO-E and model", "Model": "From the weather"}
@@ -16460,7 +17407,8 @@ FUND_SOURCE_PHRASE = {"Operator": "ENTSO-E's forecast", "Combined": "ENTSO-E's f
 def fund_gas() -> dict:
     zone = "Germany-Luxembourg"
     return session_memo("fund_gas", (),
-                        lambda: gas_demand_model(_live_dataset_frame("the_gas_consumption"), fund_weather(zone), fund_table(zone), fund_power(zone)))
+                        lambda: gas_demand_model(_live_dataset_frame("the_gas_consumption"), fund_weather(zone), fund_table(zone), fund_power(zone),
+                                                 previous=fund_previous(zone)))
 
 
 def _keep_outlook(result: dict, zone: str) -> None:
@@ -16497,9 +17445,10 @@ def _test_table(tests: pd.DataFrame, labels: dict, operator: bool) -> pd.DataFra
         if part.empty:
             continue
         row = {"Series": label, "Days tested": int(part["n"].max())}
-        for lead in FUND_HORIZONS:
-            if lead in part.index:
-                row[f"{lead} day{'s' if lead > 1 else ''} ahead"] = f"{part.loc[lead, 'share'] * 100:.1f}%"
+        for lead in sorted(part.index):
+            if pd.notna(part.loc[lead, "share"]):
+                mixed = "honest" in part and bool(part["honest"].any()) and not bool(part.loc[lead, "honest"])
+                row[f"{lead} day{'s' if lead > 1 else ''} ahead" + (", weather as it turned out" if mixed else "")] = f"{part.loc[lead, 'share'] * 100:.1f}%"
         row["Last known value, 1 day"] = f"{part.loc[1, 'last_known'] * 100:.1f}%" if 1 in part.index else "–"
         if operator:
             value = part.loc[1, "operator"] if 1 in part.index and "operator" in part else np.nan
@@ -16544,8 +17493,10 @@ def render_power_balance() -> None:
         kpi(c4, f"Demand, {day:%a %d %b}", _gw(first["load"]), f"80% range {first['load_low'] / 1000:,.1f} to {first['load_high'] / 1000:,.1f} GW", accent=PURPLE)
     move = week["residual"].mean() - actual_residual
     direction = "higher than" if move > 500 else "lower than" if move < -500 else "close to"
-    scenario_text = (f"The ranges include the spread across {result['scenarios']} ECMWF weather scenarios as well as the models' own past misses."
-                     if result["scenarios"] else "The ranges come from the models' past misses only; the weather scenarios aren't loaded, so the spread of the weather itself is left out.")
+    honest_ranges = " and at least as wide as the misses past forecasts made at each lead" if result.get("honest") else ""
+    scenario_text = (f"The ranges include the spread across {result['scenarios']} ECMWF weather scenarios as well as the models' own past misses{honest_ranges}."
+                     if result["scenarios"] else
+                     f"The ranges come from past misses{' with the weather as forecast at the time' if result.get('honest') else ' only; the weather scenarios aren' + chr(39) + 't loaded, so the spread of the weather itself is left out'}.")
     left_text = (f"leaving <b>{first['gap'] / 1000:,.1f} GW</b> for other plants and imports" if first["gap"] >= 0 else
                  f"a surplus of <b>{-first['gap'] / 1000:,.1f} GW</b> to export, store or curtail")
     if result["nuclear_from"] == "Outage notices":
@@ -16559,8 +17510,9 @@ def render_power_balance() -> None:
         st.markdown(
             f'<div class="desk-note"><p>Residual load, the demand left after wind and solar, is expected at <b>{first["residual"] / 1000:,.1f} GW</b> on {day:%a %d %b} in {html.escape(zone)}. '
             f'On {week_span} it averages {week["residual"].mean() / 1000:,.1f} GW, {direction} the {actual_residual / 1000:,.1f} GW measured on {last_span}.{nuclear_text}{gas_text}</p>'
-            f'<p class="soft">Tested on {result["tested_days"]} earlier days{tested_span}, each estimated only from the days before it, residual load missed by {test_at("residual") * 100:.1f}% a day ahead '
-            f'and {test_at("residual", 7) * 100:.1f}% a week ahead, against {test_at("residual", 1, "last_known") * 100:.1f}% for the last known value'
+            f'<p class="soft">Tested on {result["tested_days"]} earlier days{tested_span}, each estimated only from the days before it'
+            f'{" and the weather as forecast that morning" if result.get("honest") else ""}, residual load missed by {test_at("residual") * 100:.1f}% a day ahead '
+            f'and {test_at("residual", FUND_HORIZONS[-1]) * 100:.1f}% {FUND_HORIZONS[-1]} days ahead, against {test_at("residual", 1, "last_known") * 100:.1f}% for the last known value'
             + (f' and {test_at("residual", 1, "operator") * 100:.1f}% for ENTSO-E\'s own forecasts. Where ENTSO-E has published, combining its forecasts with the models '
                f'missed {test_at("residual", 1, "best") * 100:.1f}%' if pd.notna(test_at("residual", 1, "operator")) and pd.notna(test_at("residual", 1, "best")) else
                f' and {test_at("residual", 1, "operator") * 100:.1f}% for ENTSO-E\'s own forecasts' if pd.notna(test_at("residual", 1, "operator")) else "")
@@ -16608,8 +17560,12 @@ def render_power_balance() -> None:
                                                     np.where(published.eq("Operator").any(axis=1), "ENTSO-E where published", "Weather models"))
     shown["Weather scenarios"] = outlook["scenarios"]
     table(shown)
-    st.markdown("**How far each part can be trusted.** Average miss as a share of the actual value, on days the models hadn't seen. "
-                "The last known value and ENTSO-E's forecasts are the benchmarks to beat. The last column is what the outlook uses on days ENTSO-E has published: "
+    tested_with = (f"each forecast made with the weather as forecast the morning it would have been made (Open-Meteo's past runs, {result['honest_days']} days), "
+                   "so the weather forecast's own error is in" if result.get("honest") else
+                   "with the weather as it turned out, since past weather forecasts aren't loaded yet: past the first day this flatters the models, "
+                   "most for wind (on French data, 17% eight days ahead from it against 42% honestly)")
+    st.markdown("**How far each part can be trusted.** Average miss as a share of the actual value, on days the models hadn't seen, "
+                f"{tested_with}. The last known value and ENTSO-E's forecasts are the benchmarks to beat. The last column is what the outlook uses on days ENTSO-E has published: "
                 "its forecast, the model, or the two combined, whichever missed least.")
     table(_test_table(tests, {"residual": "Residual load", "load": "Demand", "wind": "Wind", "solar": "Solar", "gas": "Gas-fired output"}, True))
     chosen = {FUND_LABELS[k]: FUND_SOURCE_PHRASE[v] for k, v in result["sources"].items()}
@@ -16632,8 +17588,15 @@ def render_power_balance() -> None:
             "**Residual load and gas.** Residual load is demand minus wind and solar. Gas-fired output follows what is left after nuclear, with more in cold weather, "
             "when plants that also supply heat must run.\n\n"
             "**Testing.** Every past day is estimated only from earlier days, for each lead time. The models learn from past weather as the forecast models first saw it, "
-            "so they don't learn to trust weather that a forecast can't deliver. Past the first day the tests still use that first-day weather, so they show the models' own error, "
-            "not the weather forecast's: the weather scenarios add that part to the ranges. Outlooks are also saved as made each day and scored once the outcome is known, under Track record.\n\n"
+            "so they don't learn to trust weather that a forecast can't deliver. Each tested day then gets the weather from the run made the morning its forecast would have been "
+            "made (Open-Meteo keeps past runs up to seven days before, so eight days ahead is the longest tested), with heating's three-day temperature as known that morning. "
+            "Outlooks are also saved as made each day and scored once the outcome is known, under Track record.\n\n"
+            "**Corrections, as tested.** The last known day's miss is carried into the next days, fading with its day-to-day correlation over the last year: a day ahead it took "
+            "French residual load from 5.2% to 3.8% and German gas-fired output from 13.3% to 9.9%. Far out, wind and gas-fired output are pulled toward their last four weeks' "
+            "average by a weight per lead fitted on the past forecasts, because a forecast's wind is less sure than the wind that happened: eight days ahead, residual load "
+            "missed 7.7% instead of 8.2% in France and 21.6% instead of 23.4% in Germany.\n\n"
+            "**Ranges.** 80% ranges cover the wider of two: the misses the outlook made at that lead with the weather as forecast, and today's 51 weather scenarios run through "
+            "the models with the models' own misses. The outlook stops on the last day the scenarios cover.\n\n"
             "**What it leaves out.** Hydro, imports and exports, and curtailment when prices go negative. "
             "On real German data from 2023 to 2026, residual load a day ahead missed 6.6% from the models alone, 7.2% from the transmission operators' forecasts "
             "and 5.6% combined; on French data, 3.7%, 2.4% and 2.0%.")
@@ -16682,7 +17645,11 @@ def render_gas_demand() -> None:
     table(pd.DataFrame({"Gas day": pd.to_datetime(outlook["date"]).dt.strftime("%a %d %b"), "Total, GWh": outlook["total"].round(0), "Low": outlook["low"].round(0), "High": outlook["high"].round(0),
                         "Heating": outlook["heating"].round(0), "Gas for power": outlook["power"].round(0), "Industry and other": outlook["industry"].round(0),
                         "Small users from": np.where(outlook["small_source"].eq("Published"), "THE's published figure", "Model")}))
-    st.markdown("**How far it can be trusted.** Average miss as a share of actual use, on gas days the model hadn't seen, against the last published value.")
+    st.markdown("**How far it can be trusted.** Average miss as a share of actual use, on gas days the model hadn't seen, against the last published value. "
+                + ("Each tested day had the weather as forecast the morning it would have been made and the power outlook's own gas-fired forecast, so both forecasts' "
+                   "errors are in; past weather forecasts reach seven days, so two weeks ahead is still tested with the weather as it turned out."
+                   if result.get("honest") else "Tested with the weather and gas-fired output as they turned out, since past weather forecasts aren't loaded yet: "
+                   "past the first day this flatters the model."))
     table(_test_table(tests, {"total": "Total", "small": "Small users", "large": "Large users"}, False))
     with st.expander("How this split works"):
         st.markdown(
@@ -16706,7 +17673,8 @@ def render_outlook_record() -> None:
         need_data_note(f"{made} outlook{'s' if made != 1 else ''} saved for {zone} so far. Each one is scored once ENTSO-E publishes what happened, so the first scores appear a day or two after the first outlook.")
         return
     st.markdown(f"Residual-load outlooks for {html.escape(zone)} as saved on the day they were made, scored against what happened. {made} days of outlooks are held. "
-                "Unlike the tests on the Power balance view, these used the weather forecast as it stood, so they include the forecast's own error.")
+                "These are the outlooks exactly as shown that day, made with the weather forecast as it stood, so they include the forecast's own error, as the "
+                "Power balance tests do once past weather forecasts are loaded.")
     table(pd.DataFrame({"Lead, up to": scored["lead"].map(lambda v: f"{v} day{'s' if v > 1 else ''}"), "Days scored": scored["n"],
                         "Average miss, GW": (scored["mae"] / 1000).round(2), "Share of actual": (scored["share"] * 100).round(1).astype(str) + "%"}))
 
@@ -17513,6 +18481,270 @@ def page_model_validation():
 
 
 # =============================================================================
+# SECTION 7F · FORECAST ACCURACY PAGE
+# =============================================================================
+def _ahead(lead: int) -> str:
+    return f"{lead} day{'s' if lead > 1 else ''} ahead"
+
+
+def _lower_first(text: str) -> str:
+    return text[:1].lower() + text[1:]
+
+
+def forecast_accuracy() -> dict:
+    """Every forecast the app makes, scored the same way (SECTION 2I): a row per forecast and lead, each forecast behind it,
+    and the direction calls and VaR, which are scored by hit rate."""
+    return session_memo("forecast_accuracy", (data_version("estimates", "reads", "trades", "snapshots"), date.today()), _forecast_accuracy)
+
+
+def _forecast_accuracy() -> dict:
+    rows, details, calls, notes, pending = [], {}, [], [], []
+
+    def add(family: str, zone: str, series: str, lead: int, ahead: str, actual: pd.Series, forecast: pd.Series, unit: str, inputs: str,
+            tested: str, low=None, high=None, keep=None, scale: float = 1.0) -> None:
+        actual = actual.astype(float).groupby(level=0).last().asfreq("D") / scale
+        forecast, low, high = (s.astype(float).groupby(level=0).first() / scale if s is not None else None for s in (forecast, low, high))
+        row = accuracy_row(actual, forecast, lead, low, high, keep)
+        if row["Days"]:
+            key = f"{family}, {zone}: {_lower_first(series)}, {_lower_first(ahead)} ({_lower_first(tested)})"
+            rows.append({"Forecast": family, "Zone": zone, "Series": series, "Ahead": ahead, "Unit": unit, **row, "Inputs": inputs, "Tested": tested, "_key": key})
+            details[key] = accuracy_detail(actual, forecast, lead, low, high, keep).rename(columns={"Miss": "Error", "Last known day's miss": "Last known day's error"})
+
+    def family(name: str, run: Callable[[], None]) -> None:
+        try:
+            run()
+        except Exception as exc:          # one model's data problem mustn't hide the others' scores
+            notes.append(f"{name} could not be scored: {type(exc).__name__}: {exc}")
+
+    def price() -> None:
+        for zone in [z for z in _live_variants("entsoe_price") if z in ENTSOE_ZONES]:
+            result = epf_forecast(zone)
+            if not result.get("ready"):
+                continue
+            prices, forecasts = result["series"]["prices"], result["series"]["forecasts"]
+            point, quantiles = forecasts[result["name"]]
+            baselines = list(epf_baselines(prices))
+            days = prices.dropna().index
+            for frame, q in forecasts.values():      # the days every model and yardstick covers, as on the price page
+                days = days.intersection(frame.dropna().index if q is None else frame.index[np.isfinite(q).all(axis=(0, 2))])
+            for period, label in (("Test", f"Test year to {EPF_TEST_END - pd.Timedelta(days=1):%d %b %Y}"), ("Live", f"Since {EPF_HOLDOUT_START:%d %b %Y}")):
+                held = days[epf_period(days) == period]
+                if not len(held):
+                    continue
+                actual = prices.loc[held].to_numpy(float)
+                miss = {name: np.abs(actual - forecasts[name][0].loc[held].to_numpy(float)) for name in [result["name"], *baselines]}
+                ref = min(baselines, key=lambda name: miss[name].mean())
+                q = quantiles[:, point.index.get_indexer(held)]
+                scale, mae = float(np.abs(actual).mean()), float(miss[result["name"]].mean())
+                key = f"Day-ahead price, {zone}: hourly price, day ahead ({_lower_first(label)})"
+                rows.append({"Forecast": "Day-ahead price", "Zone": zone, "Series": "Hourly price", "Ahead": "Day ahead", "Unit": "EUR/MWh", "Days": len(held),
+                             "From": held[0].date(), "To": held[-1].date(), "Miss": mae, "Miss %": mae / scale, "Bias": float((point.loc[held].to_numpy(float) - actual).mean()),
+                             "Yardstick": ref, "Yardstick miss %": float(miss[ref].mean()) / scale, "Better by": 1.0 - mae / float(miss[ref].mean()),
+                             "DM p": dm_pvalue(miss[result["name"]], miss[ref]) if len(held) >= 10 else np.nan,
+                             "Range held": float(((actual >= q[1]) & (actual <= q[5])).mean()), "Inputs": "As known at the noon auction the day before", "Tested": label, "_key": key})
+                details[key] = pd.DataFrame({"For": held.date, "Data to": (held - pd.Timedelta(days=1)).date, "Forecast": point.loc[held].mean(axis=1).to_numpy(),
+                                             "Actual": actual.mean(axis=1), "Error": point.loc[held].mean(axis=1).to_numpy() - actual.mean(axis=1),
+                                             "Hourly miss": miss[result["name"]].mean(axis=1), f"{ref}'s hourly miss": miss[ref].mean(axis=1),
+                                             "Hours in the 80% range": ((actual >= q[1]) & (actual <= q[5])).sum(axis=1)}).iloc[::-1].reset_index(drop=True)
+            base, outcome = point.mean(axis=1), prices.mean(axis=1)
+            base_q = residual_quantiles(base.to_frame(), outcome.to_frame())[:, :, 0]
+            tested = pd.Series(np.isin(epf_period(base.index), ("Test", "Live")), index=base.index)
+            add("Day-ahead price", zone, "Daily base", 1, "Day ahead", outcome, base, "EUR/MWh", "As known at the noon auction the day before", "Walk-forward",
+                pd.Series(base_q[1], index=base.index), pd.Series(base_q[5], index=base.index), tested)
+            store = desk_store()
+            log = store.load_price_estimates(zone) if store is not None else pd.DataFrame()
+            if not log.empty:
+                index = pd.to_datetime(log["delivery_date"])
+                as_made = lambda column: pd.Series(pd.to_numeric(log[column], errors="coerce").to_numpy(float), index=index)
+                add("Day-ahead price", zone, "Daily base", 1, "Day ahead", daily_base_prices(zone_prices(zone)), as_made("estimate"), "EUR/MWh",
+                    "As shown that day", "Saved as made", as_made("low"), as_made("high"))
+
+    def power() -> None:
+        record = _live_dataset_frame("fund_outlook_record")
+        for zone in FUND_ZONES:
+            result = fund_power(zone)
+            if not result.get("ready") or "walked" not in result:
+                continue
+            inputs = "Weather as forecast then" if result["honest"] else "Weather as it turned out"
+            for name in result["walked"][1].columns:
+                for h in FUND_HORIZONS:
+                    add("Power balance", zone, FUND_LABELS[name], h, _ahead(h), result["actual"][name], result["walked"][h][name], "GW", inputs, "Walk-forward", scale=1000.0)
+                # A day ahead the outlook shows ENTSO-E's forecast, or its blend with the model, where that missed less (the blend starts once
+                # the model has a few months of past forecasts to weigh against).
+                uses = [result["sources"].get(n, "Model") for n in (("load", "wind", "solar") if name == "residual" else (name,))]
+                if name in result["shown_first"] and any(source != "Model" for source in uses):
+                    add("Power balance", zone, f"{FUND_LABELS[name]}, as shown", 1, _ahead(1), result["actual"][name], result["shown_first"][name], "GW",
+                        "ENTSO-E's forecast, the model or both, whichever missed least on these days", "Walk-forward", scale=1000.0)
+            part = record.loc[record["zone"].eq(zone)] if not record.empty and "zone" in record.columns else pd.DataFrame()
+            for name in [c for c in ("residual", "load", "wind", "solar", "gas") if c in part.columns]:
+                for h in FUND_HORIZONS:
+                    made = part.loc[pd.to_numeric(part["lead"], errors="coerce").eq(h)]
+                    if made.empty:
+                        continue
+                    as_made = lambda column: pd.Series(pd.to_numeric(made[column], errors="coerce").to_numpy(float), index=pd.to_datetime(made["date"])) if column in made else None
+                    add("Power balance", zone, FUND_LABELS[name], h, _ahead(h), result["actual"][name], as_made(name), "GW", "As shown that day", "Saved as made",
+                        as_made(f"{name}_low"), as_made(f"{name}_high"), scale=1000.0)
+
+    def german_gas() -> None:
+        result = fund_gas()
+        if not result.get("ready") or "walked" not in result:
+            return
+        for name, label in (("total", "Total"), ("small", "Small users"), ("large", "Large users")):
+            for h in LEAD_GROUPS:
+                inputs = "Weather and gas-fired output as forecast then" if h in result["honest"] else "Weather and gas-fired output as they turned out"
+                add("German gas demand", "Germany", label, h, _ahead(h), result["actual"][name], result["walked"][h][name], "GWh/d", inputs, "Walk-forward")
+
+    def eu_gas() -> None:
+        previous, daily = _live_dataset_frame("gas_basket_previous"), gas_balance_daily()
+        if previous.empty or daily is None or daily.empty:
+            if daily is not None and not daily.empty:
+                pending.append("EU gas demand is scored once past weather forecasts for its cities are fetched, at the next Update market data.")
+            return
+        demand, renewables = daily["Implied demand"], gas_renewables_inputs()[0]
+        then = None
+        if renewables is not None and len(renewables.dropna().index.intersection(demand.dropna().index)) >= 548:     # as the projection decides
+            powers = [fund_power(zone) for zone in GAS_POWER_ZONES]
+            if all(p.get("ready") and "walked" in p for p in powers):
+                then = {lead: powers[0]["walked"][_bucket(lead)][["wind", "solar"]].add(powers[1]["walked"][_bucket(lead)][["wind", "solar"]]) / 1000.0 for lead in (3, 7)}
+        walked = gas_demand_walk(demand, gas_basket_temperature(_live_dataset_frame("gas_basket_weather")), previous,
+                                 renewables if then is not None else None, then)
+        inputs = "Weather" + (", wind and sun" if then is not None else "") + " as forecast then"
+        for lead, forecast in walked.items():
+            add("EU gas demand", "EU", "Implied demand", lead, _ahead(lead), demand, forecast, "GWh/d", inputs, "Walk-forward")
+
+    def winter() -> None:
+        test = winter_accuracy(daily_fill(_live_dataset_frame("gie_agsi_history")), archive_hdd(_live_dataset_frame("weather_archive")))
+        for month, day in WINTER_ORIGINS:
+            part = test.loc[test["origin"].map(lambda d: (d.month, d.day) == (month, day))]
+            if part.empty:
+                continue
+            miss, base = (part["model"] - part["actual"]).abs(), (part["yardstick"] - part["actual"]).abs()
+            scale = float(part["actual"].abs().mean())
+            ahead = f"From {date(2001, month, day):%d %b}"
+            key = f"Winter storage, EU: fill on 31 March, {_lower_first(ahead)} (past winters)"
+            rows.append({"Forecast": "Winter storage", "Zone": "EU", "Series": "Fill on 31 March", "Ahead": ahead, "Unit": "% full", "Days": len(part),
+                         "From": part["origin"].min(), "To": part["origin"].max(), "Miss": float(miss.mean()), "Miss %": float(miss.mean()) / scale,
+                         "Bias": float((part["model"] - part["actual"]).mean()), "Yardstick": "Average past winter", "Yardstick miss %": float(base.mean()) / scale,
+                         "Better by": 1.0 - float(miss.mean()) / float(base.mean()) if base.mean() > 0 else np.nan,
+                         "DM p": dm_lead_pvalue(miss.to_numpy(), base.to_numpy()), "Range held": np.nan, "Inputs": "Normal weather from earlier winters",
+                         "Tested": "Past winters", "_key": key})
+            details[key] = pd.DataFrame({"For": [date(w + 1, 3, 31) for w in part["winter"]], "Data to": part["origin"], "Forecast": part["model"], "Actual": part["actual"],
+                                         "Error": part["model"] - part["actual"], "Average past winter's error": part["yardstick"] - part["actual"]}).iloc[::-1].reset_index(drop=True)
+
+    def market_reads() -> None:
+        ensure_replayed_reads()
+        reads, paths = saved_reads(), track_paths()
+        overall = session_memo("track_tables", data_version("reads", "live", "snapshots"), lambda: track_tables(reads, paths))["overall"]
+        for r in overall.to_dict("records") if not overall.empty else []:
+            if r["calls"] and r["right"] is not None and pd.notna(r["right"]):
+                calls.append({"Forecast": "Market Read", "What": f"{r['market']}: direction over {r['horizon']} working day{'s' if r['horizon'] > 1 else ''}",
+                              "Tested": "Saved as made" if r["source"] == "Recorded" else "Replayed on past data", "Days or calls": int(r["calls"]),
+                              "Hit rate, %": r["right"] * 100, "To beat, %": r["chance"] * 100,
+                              "Verdict": f"{r['verdict']} (90% range {r['low'] * 100:.0f} to {r['high'] * 100:.0f}% on {r['independent']} independent calls)"
+                              if r["low"] is not None else r["verdict"]})
+
+    def var() -> None:
+        buckets = executed_buckets()
+        if buckets.empty:
+            return
+        rate = fx_rate("eur_per_gbp")
+        outcome = session_memo("var", (data_version("trades", "snapshots"), rate), lambda: historical_var(buckets, saved_snapshots(), rate, prepared=saved_moves()))
+        demo = bool(saved_snapshots()["source"].isin(DEMO_HISTORY_SOURCES).any())
+        for level in (0.95, 0.99):
+            check = var_backtest(outcome.get("pnl"), level)
+            if check["tests"]:
+                calls.append({"Forecast": "Value at risk", "What": f"1-day VaR at {level:.0%}, today's book", "Tested": "Each day from earlier days only",
+                              "Days or calls": check["tests"], "Hit rate, %": (1.0 - check["exceptions"] / check["tests"]) * 100, "To beat, %": level * 100,
+                              "Verdict": f"{check['verdict']} ({check['exceptions']} losses beyond VaR against {check['expected']:.1f} expected, Kupiec p {check['p_value']:.2f})"
+                                         + (". Demo prices in the history: this says nothing about real risk" if demo else "")})
+
+    for name, run in (("The day-ahead price", price), ("The power balance", power), ("German gas demand", german_gas), ("EU gas demand", eu_gas),
+                      ("The winter storage projection", winter), ("Market Read", market_reads), ("Value at risk", var)):
+        family(name, run)
+    return {"summary": pd.DataFrame(rows), "details": details, "calls": pd.DataFrame(calls), "notes": notes, "pending": pending}
+
+
+def _accuracy_table(summary: pd.DataFrame) -> pd.DataFrame:
+    shown = lambda p: "" if not np.isfinite(p) else "< 0.001" if p < 0.001 else f"{p:.3f}"
+    return pd.DataFrame({"Forecast": summary["Forecast"], "Zone": summary["Zone"], "Series": summary["Series"], "Ahead": summary["Ahead"],
+                         "Days": summary["Days"], "Average miss": summary["Miss"].round(2), "Unit": summary["Unit"], "Miss, %": summary["Miss %"] * 100,
+                         "Best yardstick": summary["Yardstick"].where(summary["Miss"].notna(), f"Scored from {ACCURACY_MIN_DAYS} days"), "Its miss, %": summary["Yardstick miss %"] * 100, "Better by, %": summary["Better by"] * 100,
+                         "DM p": summary["DM p"].map(shown), "80% range held, %": summary["Range held"] * 100, "Bias": summary["Bias"].round(2),
+                         "Inputs": summary["Inputs"], "Tested": summary["Tested"], "From": summary["From"], "To": summary["To"]})
+
+
+def page_forecast_accuracy():
+    title_block("Forecast accuracy", "Every forecast the app makes, scored on days it hadn't seen, from what was known when it was made, against the simple forecasts it must beat.")
+    with st.spinner("Scoring every forecast"):
+        result = forecast_accuracy()
+    summary, details, calls = result["summary"], result["details"], result["calls"]
+    for note in result["notes"]:
+        st.warning(note)
+    for note in result["pending"]:
+        st.caption(note)
+    if summary.empty and calls.empty:
+        need_data_note("No forecast has enough history to score yet. Select Update market data: each model is scored here once its data and forecasts are in.")
+        update_button("accuracy_update")
+        return
+    scored = summary.loc[summary["Miss"].notna()] if not summary.empty else summary
+    if not scored.empty:
+        flattered = scored["Inputs"].str.contains("turned out")
+        honest = scored.loc[~flattered]       # the headline counts only forecasts that had nothing they couldn't have known
+        clear = honest.loc[(honest["DM p"] < 0.05) & (honest["Better by"] > 0)]
+        behind = honest.loc[~(honest["Better by"] > 0)]
+        listed = "; ".join(f"{r['Forecast']}, {r['Zone']}, {_lower_first(r['Series'])} {_lower_first(r['Ahead'])}" for r in behind.head(6).to_dict("records"))
+        with st.container(key="hero"):
+            st.markdown(f'<div class="desk-note"><p><b>{len(honest)}</b> forecasts scored across {honest["Forecast"].nunique()} models from only what was known when each was made. '
+                        f'<b>{len(clear)}</b> clearly miss less than the best simple yardstick on the same days (DM p below 0.05), {len(honest) - len(clear) - len(behind)} miss less '
+                        f'without clear evidence, and <b>{len(behind)}</b> don\'t beat it{": " + html.escape(listed) + ("…" if len(behind) > 6 else "") if len(behind) else ""}.</p>'
+                        + (f'<p class="soft">{int(flattered.sum())} more, marked "as it turned out" in Inputs, had the real weather because past weather forecasts that far ahead '
+                           "aren't kept: they show the model's own error only, flatter it, and aren't counted above.</p>" if flattered.any() else "")
+                        + '<p class="soft">"Saved as made" rows score the forecasts the app actually showed, the truest test, and fill in as days pass.</p></div>', unsafe_allow_html=True)
+        families = ["All"] + list(dict.fromkeys(summary["Forecast"]))
+        family = st.radio("Model", families, horizontal=True, key="accuracy_family")
+        shown = summary if family == "All" else summary.loc[summary["Forecast"].eq(family)]
+        table(_accuracy_table(shown))
+        st.caption("Average miss is the mean absolute error, and Miss, % is that as a share of the average actual value. The yardsticks are the last known day, the same weekday "
+                   "a week (or two) before and the last four weeks' average, each from what was known when the forecast was made; the best of them on the same days is shown. "
+                   "Better by is how much less the forecast misses than that yardstick. DM p is the one-sided Diebold-Mariano p-value that it misses less, allowing for "
+                   "forecasts made several days ahead overlapping: below 0.05 is clear evidence. 80% range held should be near 80%. Bias above zero means forecasts ran high.")
+        st.subheader("Each forecast")
+        key = st.selectbox("Forecast", list(shown["_key"]), key="accuracy_pick")
+        detail = details[key]
+        unit = shown.loc[shown["_key"].eq(key), "Unit"].iloc[0]
+        fig = go.Figure()
+        if {"Low", "High"} <= set(detail.columns) and detail["Low"].notna().any():
+            _band(fig, detail["For"], detail["Low"], detail["High"], AMBER, "80% range")
+        fig.add_trace(go.Scatter(x=detail["For"], y=detail["Actual"], mode="lines+markers" if len(detail) < 40 else "lines", name="Actual", line=dict(color=TEXT, width=1.5)))
+        fig.add_trace(go.Scatter(x=detail["For"], y=detail["Forecast"], mode="lines+markers" if len(detail) < 40 else "lines", name="Forecast", line=dict(color=AMBER, width=1.5)))
+        fig.update_layout(title=f"{key[:1].upper() + key[1:]}, {unit}", hovermode="x unified")
+        chart(fig, 340)
+        table(detail)
+        everything = pd.concat([frame.assign(Forecast_of=name) for name, frame in details.items()], ignore_index=True)
+        st.download_button("Download every forecast as CSV", data=everything.to_csv(index=False).encode("utf-8"), file_name="merit_forecast_accuracy.csv", mime="text/csv")
+    if not calls.empty:
+        st.subheader("Direction calls and loss limits")
+        table(calls)
+        st.caption("Market Read is scored on whether the price moved the way it said, against the hit rate of always calling the side prices more often took. "
+                   "VaR is scored on the share of days the loss stayed within it, against its confidence level.")
+    with st.expander("How the scoring works"):
+        st.markdown(
+            "**Only what was known.** Each past day is forecast by the same model as today's, refitted only on days whose outcome was known that morning, with inputs as they "
+            "stood then: the day-ahead price from what its noon auction could see; the power balance, German and EU gas demand from the weather run made that morning "
+            "(Open-Meteo keeps past runs up to seven days before the day); German gas from the power outlook's own forecast of gas-fired output, and EU gas from its wind "
+            "and sun forecasts beyond the day ENTSO-E has published. Where past weather forecasts aren't held, the row says the weather is as it turned out: that shows the "
+            "model's own error only.\n\n"
+            "**Which days.** The price is scored on its frozen test year and the days since, never on the year its settings were chosen on. The power balance and German gas "
+            "demand on their last six months, EU gas demand on every day its past weather forecasts reach (they are kept from the first update on, so this grows). The winter "
+            "projection is replayed from the 1st of each month October to March on every past winter the storage history allows, fitted on the days before that date, with "
+            "normal weather after it (the average of earlier winters), so it can't see the winter it forecasts.\n\n"
+            "**Saved as made.** The day-ahead price and the power outlook are also saved each day as shown, before the outcome is known, and scored here as days pass. "
+            "Market Read keeps its calls the same way.\n\n"
+            "**Not scored here.** The EU gas balance's storage path (supply is held at its last two weeks), the Hedge Advisor and the curve volatilities behind asset values: "
+            "they are fitted on history and don't forecast a day on their own.")
+
+
+# =============================================================================
 # SECTION 9 · APP ENTRY POINT
 # =============================================================================
 PAGES = {
@@ -17534,6 +18766,7 @@ PAGES = {
     "Live Data Integrations": page_live_data_integrations,
     "Data & Assumptions": page_data_assumptions,
     "Model Validation": page_model_validation,
+    "Forecast Accuracy": page_forecast_accuracy,
 }
 
 
