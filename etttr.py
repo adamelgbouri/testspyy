@@ -5302,7 +5302,11 @@ def epf_scorecard(prices: pd.DataFrame, forecasts: dict, baselines: Sequence[str
                 row.update({"Pinball": float(np.maximum(EPF_LEVELS[:, None, None] * gap, (EPF_LEVELS[:, None, None] - 1.0) * gap).mean()),
                             "Cover 80%": float(((actual >= q[1]) & (actual <= q[5])).mean()), "Cover 90%": float(((actual >= q[0]) & (actual <= q[6])).mean())})
             rows.append(row)
-    return pd.DataFrame(rows)
+    # Its columns even with no rows: on a new desk the first background parts cover the warm-up year only, so no period has a week yet.
+    return pd.DataFrame(rows, columns=EPF_CARD_COLUMNS)
+
+
+EPF_CARD_COLUMNS = ["Period", "Model", "Days", "MAE", "RMSE", "rMAE", "Base MAE", "Pinball", "Cover 80%", "Cover 90%", "Against", "DM p", "MCS p"]
 
 
 def confidence_set(losses: dict, reps: int = 2000, block: int = 7, seed: int = 0) -> dict:
@@ -13924,6 +13928,22 @@ def run_model_validation(current_trades: pd.DataFrame, current_curves: dict[str,
         assert_close(float(frame.loc[frame["back"].eq(4), "temperature"].iloc[0]), float((np.arange(len(weights)) + 4.0) @ weights / weights.sum()))
         return f"45 days come in two requests for all {len(GAS_BASKET)} cities, each run kept for each day, the cities weighted by gas use as the basket is."
 
+    def check_scorecard_before_periods() -> str:
+        """A new desk forecasts the warm-up year first: its scorecard must be empty with its columns, not a frame the page can't
+        read (a KeyError on 'DM p' on a fresh Streamlit Cloud deployment, 1 Dec 2026), and fill in once a period holds a week."""
+        rng = np.random.default_rng(8)
+        days = pd.date_range(EPF_VALID_START - pd.Timedelta(days=120), periods=130)
+        prices = pd.DataFrame(80.0 + rng.normal(0, 10, (len(days), 24)), index=days)
+        forecasts = {"Seasonal naive": (prices.shift(7), None), "Day before": (prices.shift(1), None), "Week before": (prices.shift(7), None),
+                     "Model": (prices + rng.normal(0, 3, prices.shape), None)}
+        early = epf_scorecard(prices.iloc[:110], {k: (v.iloc[:110], q) for k, (v, q) in forecasts.items()}, list(forecasts)[:3])
+        later = epf_scorecard(prices, forecasts, list(forecasts)[:3])
+        if not early.empty or list(early.columns) != EPF_CARD_COLUMNS or "DM p" not in early.columns:
+            raise AssertionError("Before any period holds a week of forecasts, the scorecard must be empty with its columns.")
+        if later.empty or set(later["Period"]) != {"Validation"} or int(later["Days"].iloc[0]) != 10:
+            raise AssertionError(f"With ten validation days the scorecard must score them: {later[['Period', 'Days']].to_dict('records') if not later.empty else 'empty'}.")
+        return "With only warm-up days held the scorecard is empty with its columns, so the page explains it's filling in; ten validation days are then scored."
+
     def check_adaptive_ranges() -> str:
         """The price ranges' calibration: with no adaptive step it is the plain rolling quantile of past misses; with it, cover
         recovers sooner when misses grow; and a day's range never moves when later prices do."""
@@ -15310,6 +15330,7 @@ def run_model_validation(current_trades: pd.DataFrame, current_curves: dict[str,
         ("Holidays and kinds of day", "Price forecast", check_estimate_calendar),
         ("Known answer recovered, leakage caught", "Price forecast", epf_self_checks),
         ("Ranges adapt when misses grow, never to later prices", "Price forecast", check_adaptive_ranges),
+        ("Scorecard on a new desk, before any period is ready", "Price forecast", check_scorecard_before_periods),
         ("Weather across a zone in one request", "Live API integration", check_zone_weather_fetch),
         ("P&L drivers add up", "Daily P&L", check_pnl_drivers),
         ("Crisis replay by hand", "Risk", check_crisis_replay),
@@ -17122,6 +17143,11 @@ def epf_forecast(zone: str) -> dict:
 
 def render_epf_scorecard(card: pd.DataFrame) -> None:
     st.subheader("Honest test, hour by hour")
+    if card is None or card.empty or "DM p" not in card.columns:
+        running = sum(1 for task in (st.session_state.get("update_job") or {}).get("tasks", []) if task.lane.startswith("forecast"))
+        need_data_note(f"The test fills in as the app forecasts every past day, from {EPF_VALID_START:%d %b %Y} on, in the background: each period is scored once it "
+                       "holds a week of forecasts." + (f" {running} parts are running now." if running else " It carries on whenever the app is open."))
+        return
     shown = lambda p: "" if not np.isfinite(p) else "< 0.001" if p < 0.001 else f"{p:.3f}"
     table(card.assign(**{"DM p": card["DM p"].map(shown), "MCS p": card["MCS p"].map(shown), "Cover 80%": card["Cover 80%"] * 100, "Cover 90%": card["Cover 90%"] * 100}))
     st.caption(f"Each delivery day is forecast from what its auction could see at noon the day before, with each model refitted every day. Models were chosen on VALIDATION, "
