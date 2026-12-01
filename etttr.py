@@ -3227,15 +3227,14 @@ class ReportPdf:
         self.y -= height
 
     # Blocks
-    def masthead(self, kicker: str, title: str, date_text: str, meta: Sequence[tuple[str, str]], badge: str = "") -> None:
-        band = 132
+    def masthead(self, kicker: str, title: str, date_text: str, meta: Sequence[tuple[str, str]], badge: str = "", band: float = 132) -> None:
         self.rect(0, self.H - band, self.W, band, self.BAND)
         steps = 40
         for i in range(steps):                      # the brand gradient as a thin strip under the band
             t = i / (steps - 1)
             colour = tuple(a + (b - a) * t for a, b in zip((0.31, 0.70, 0.96), self.TEAL))
             self.rect(self.W * i / steps, self.H - band - 3, self.W / steps + 0.5, 3, colour)
-        top = self.H - 46
+        top = self.H - 46 + (132 - band) / 2        # a shorter band keeps the same layout, lifted
         self.text(self.M, top, kicker.upper(), 7.5, True, (0.31, 0.70, 0.96), spacing=1.8)
         if badge:
             x = self.M + self.width(kicker.upper(), 7.5, True, 1.8) + 10
@@ -3252,7 +3251,7 @@ class ReportPdf:
                 self.text(value_x, row_y, piece, 8, False, (0.92, 0.94, 0.95))
                 row_y -= 11
             row_y -= 2
-        self.y = self.H - band - 26
+        self.y = self.H - band - 22
 
     def callout(self, text: str, color: tuple, fill: tuple, lead: str = "", tag: str = "") -> None:
         body = (f"{lead}  " if lead else "") + text
@@ -3364,6 +3363,218 @@ class ReportPdf:
             self.y = top - height
             self.line(self.M, self.y, self.W - self.M, self.y, self.RULE, 0.5)
         self.gap(6)
+
+    # Charts and visual blocks: vector paths, sharp in print and a few kilobytes each
+    @staticmethod
+    def tint(color: tuple, share: float = 0.2) -> tuple:
+        """A colour mixed into white, for fills behind lines."""
+        return tuple(1.0 - share * (1.0 - c) for c in color)
+
+    def path(self, points: Sequence[tuple], color: tuple = None, width: float = 1.0, dash: Optional[tuple] = None, fill: Optional[tuple] = None) -> None:
+        """A line through points, or with fill a filled shape. A missing value breaks the line."""
+        runs, run = [], []
+        for px, py in list(points) + [(float("nan"), float("nan"))]:
+            if math.isfinite(px) and math.isfinite(py):
+                run.append((px, py))
+            else:
+                runs, run = (runs + [run] if len(run) > 1 else runs), []
+        for run in runs:
+            body = b"%.2f %.2f m " % run[0] + b"".join(b"%.2f %.2f l " % p for p in run[1:])
+            if fill is not None:
+                self._add(b"%.3f %.3f %.3f rg " % fill + body + b"h f\n")
+            else:
+                self._add(b"%.3f %.3f %.3f RG %.2f w " % (*(color or self.INK), width) + (b"[%.1f %.1f] 0 d " % dash if dash else b"")
+                          + body + b"S" + (b" [] 0 d" if dash else b"") + b"\n")
+
+    def dot(self, x: float, y: float, r: float, color: tuple) -> None:
+        k = 0.5523 * r
+        self._add(b"%.3f %.3f %.3f rg %.2f %.2f m " % (*color, x + r, y) + b"".join(b"%.2f %.2f %.2f %.2f %.2f %.2f c " % arc for arc in (
+            (x + r, y + k, x + k, y + r, x, y + r), (x - k, y + r, x - r, y + k, x - r, y), (x - r, y - k, x - k, y - r, x, y - r), (x + k, y - r, x + r, y - k, x + r, y))) + b"f\n")
+
+    def arrow(self, x: float, y: float, size: float, up: bool, color: tuple) -> None:
+        """A small filled triangle, pointing up or down, sitting on the text baseline at (x, y)."""
+        h = size * 0.85
+        self.path([(x, y), (x + size, y), (x + size / 2, y + h)] if up else [(x, y + h), (x + size, y + h), (x + size / 2, y)], fill=color)
+
+    @staticmethod
+    def _ticks(low: float, high: float, count: int = 4) -> list[float]:
+        high = high if high > low else low + 1.0
+        raw = (high - low) / count
+        power = 10.0 ** math.floor(math.log10(raw))
+        step = next(m * power for m in (1, 2, 2.5, 5, 10) if m * power >= raw)
+        ticks = [math.floor(low / step) * step]
+        while ticks[-1] < high - 1e-9:
+            ticks.append(ticks[-1] + step)
+        return ticks
+
+    def plot(self, x: float, top: float, w: float, h: float, title: str, unit: str = "", series: Sequence[dict] = (), bands: Sequence[dict] = (),
+             marks: Sequence[dict] = (), x_ticks: Optional[Sequence[tuple]] = None, fmt: Optional[Callable] = None, right: float = 0.0) -> None:
+        """A small line chart in the box from (x, top), w wide and h high. series: dicts with x (dates), y, color and optionally width,
+        dash, label (legend) and end (a label at the last point). bands: x, low, high, color, drawn as a fill. marks: x, y, color and
+        optionally low and high (a whisker), text and label. right leaves room for end labels."""
+        when = lambda d: float(pd.Timestamp(d).toordinal())
+        self.text(x, top - 8, title, 8.2, True, self.INK)
+        if unit:
+            self.text(x + self.width(title, 8.2, True) + 5, top - 8, unit, 7, False, self.GRAY)
+        legend = [(s["label"], s["color"], s.get("dash")) for s in series if s.get("label")] + [(m["label"], m["color"], "dot") for m in marks if m.get("label")]
+        title_w = self.width(title, 8.2, True) + (self.width(unit, 7) + 5 if unit else 0)
+        below = title_w + sum(self.width(label, 6.6) + 23 for label, _, _ in legend) + 8 > w      # no room beside the title: a row of its own
+        row = top - 19 if below else top - 8
+        lx = x + w
+        for label, color, dash in reversed(legend):
+            lx -= self.width(label, 6.6) + 3
+            self.text(lx, row, label, 6.6, False, self.GRAY)
+            lx -= 13
+            if dash == "dot":
+                self.dot(lx + 6, row + 2.3, 2.2, color)
+            else:
+                self.path([(lx + 1, row + 2.3), (lx + 11, row + 2.3)], color, 1.6, dash)
+            lx -= 7
+        xs = [when(d) for s in (*series, *bands) for d in s["x"]] + [when(m["x"]) for m in marks]
+        ys = [float(v) for s in series for v in s["y"]] + [float(v) for b in bands for v in (*b["low"], *b["high"])] + \
+             [float(m[k]) for m in marks for k in ("y", "low", "high") if m.get(k) is not None]
+        ys = [v for v in ys if math.isfinite(v)]
+        if not xs or not ys:
+            return
+        x0, x1 = min(xs), max(xs)
+        x1 = x1 if x1 > x0 else x0 + 1.0
+        ticks = self._ticks(min(ys), max(ys))
+        y0, y1 = ticks[0], ticks[-1]
+        left, edge, bottom, upper = x + 26, x + w - right, top - h + 12, top - (28 if below else 17)
+        px = lambda d: left + (when(d) - x0) / (x1 - x0) * (edge - left)
+        py = lambda v: bottom + (float(v) - y0) / (y1 - y0) * (upper - bottom) if v is not None and math.isfinite(float(v)) else float("nan")
+        fmt = fmt or (lambda v: f"{v:,.0f}")
+        for t in ticks:
+            self.line(left, py(t), edge, py(t), self.RULE, 0.4)
+            self.text(left - 4, py(t) - 2.3, fmt(t), 6.3, False, self.GRAY, align="right")
+        if x_ticks is None:
+            x_ticks = [(d, f"{d:%d %b}".lstrip("0")) for d in pd.date_range(pd.Timestamp.fromordinal(int(x0)), pd.Timestamp.fromordinal(int(x1)), periods=4)]
+        for d, label in x_ticks:
+            if x0 - 0.5 <= when(d) <= x1 + 0.5:
+                self.text(px(d), bottom - 9, label, 6.3, False, self.GRAY, align="center")
+        for b in bands:
+            self.path([(px(d), py(v)) for d, v in zip(b["x"], b["high"])] + [(px(d), py(v)) for d, v in zip(list(b["x"])[::-1], list(b["low"])[::-1])], fill=b["color"])
+        labels = []          # value labels at line ends and marks, drawn last and spread apart so none overprints another
+        for s in series:
+            points = [(px(d), py(v)) for d, v in zip(s["x"], s["y"])]
+            self.path(points, s["color"], s.get("width", 1.3), s.get("dash"))
+            finite = [p for p in points if math.isfinite(p[1])]
+            if s.get("end") and finite:
+                labels.append([finite[-1][0] + 3, finite[-1][1] - 2.3, s["end"], s["color"]])
+        for m in marks:
+            mx = px(m["x"])
+            if m.get("low") is not None and m.get("high") is not None:
+                self.line(mx, py(m["low"]), mx, py(m["high"]), m["color"], 1.1)
+                for end in (m["low"], m["high"]):
+                    self.line(mx - 2.5, py(end), mx + 2.5, py(end), m["color"], 1.1)
+            self.dot(mx, py(m["y"]), 2.6, m["color"])
+            if m.get("text"):
+                labels.append([mx + 5, py(m["y"]) - 2.3, m["text"], m["color"]])
+        labels.sort(key=lambda label: label[1])
+        for lower, upper in zip(labels, labels[1:]):
+            if abs(upper[0] - lower[0]) < 40 and upper[1] - lower[1] < 8:
+                upper[1] = lower[1] + 8
+        for x_, y_, text_, color_ in labels:
+            self.text(x_, y_, text_, 6.6, True, color_)
+
+    def bars(self, x: float, top: float, w: float, title: str, rows: Sequence[tuple], fmt: Callable) -> float:
+        """Horizontal bars around zero, gains green and losses red. rows are (label, value). Returns the height used."""
+        self.text(x, top - 8, title, 8.2, True, self.INK)
+        label_w = min(max((self.width(label, 7.2) for label, _ in rows), default=0) + 8, w * 0.45)
+        value_w = max((self.width(fmt(v), 7.2, True) for _, v in rows), default=0) + 6
+        low, high = min([0.0] + [v for _, v in rows]), max([0.0] + [v for _, v in rows])
+        span = (high - low) or 1.0
+        area = w - label_w - 2 * value_w
+        zero = x + label_w + value_w + area * (-low / span)
+        y = top - 22
+        for label, value in rows:
+            self.text(x, y, label, 7.2, False, self.INK)
+            length = area * abs(value) / span
+            color = self.GAIN if value > 0 else self.LOSS
+            self.rect(zero if value >= 0 else zero - length, y - 1.5, max(length, 0.6), 8, color)
+            self.text(zero + length + 4 if value >= 0 else zero - length - 4, y, fmt(value), 7.2, True, color, align="left" if value >= 0 else "right")
+            y -= 13
+        self.line(zero, top - 13, zero, y + 7, self.GRAY, 0.5)
+        return top - y
+
+    def dial(self, x: float, top: float, w: float, name: str, reading: str, confidence: str, score: float, note: str, color: tuple) -> None:
+        """A market read on a bearish-to-bullish track: the verdict, its confidence, and what leads it."""
+        self.text(x, top - 8, name, 8.2, True, self.INK)
+        self.text(x + w, top - 8, confidence, 6.6, False, self.GRAY, align="right")
+        self.text(x, top - 22, reading, 10, True, color)
+        track = top - 31
+        third = w / 3
+        for i, shade in enumerate((self.tint(self.LOSS, 0.35), self.RULE, self.tint(self.GAIN, 0.35))):
+            self.rect(x + i * third, track - 2, third, 4, shade)
+        knob = x + (max(-1.0, min(1.0, score)) + 1.0) / 2.0 * w
+        self.dot(knob, track, 4.4, (1, 1, 1))
+        self.dot(knob, track, 3.3, color)
+        self.text(x, track - 11, "Bearish", 6.1, False, self.GRAY)
+        self.text(x + w, track - 11, "Bullish", 6.1, False, self.GRAY, align="right")
+        for i, piece in enumerate(self.wrap(note, 7, w)[:2]):
+            self.text(x, track - 23 - i * 9, piece, 7, False, self.GRAY)
+
+    def tiles(self, items: Sequence[dict]) -> None:
+        """A row of figures: label, value, the change with an arrow, when it's from, and a sparkline of the recent path."""
+        gap, height = 6, 60
+        width = (self.W - 2 * self.M - gap * (len(items) - 1)) / max(len(items), 1)
+        self.need(height + 8)
+        top = self.y
+        for i, item in enumerate(items):
+            x = self.M + i * (width + gap)
+            self.rect(x, top - height, width, height, self.SOFT)
+            self.text(x + 8, top - 13, item["label"].upper(), 6.1, True, self.GRAY, spacing=0.5)
+            self.text(x + 8, top - 30, item["value"], 13, True, self.INK)
+            tone = item.get("tone", 0)
+            color = self.GAIN if tone > 0 else self.LOSS if tone < 0 else self.GRAY
+            cx = x + 8
+            if item.get("change"):
+                if item.get("direction"):
+                    self.arrow(cx, top - 42.5, 6, item["direction"] > 0, color)
+                    cx += 9
+                self.text(cx, top - 42, item["change"], 7.4, True, color)
+            self.text(x + 8, top - 53, item.get("sub", ""), 6, False, self.GRAY)
+            spark = [float(v) for v in item.get("spark", []) if v is not None and math.isfinite(float(v))]
+            if len(spark) >= 3:
+                low, high = min(spark), max(spark)
+                sx, sw, sy, sh = x + width * 0.56, width * 0.38, top - 54, 13      # beside the change, under the value
+                points = [(sx + sw * k / (len(spark) - 1), sy + (sh * (v - low) / (high - low) if high > low else sh / 2)) for k, v in enumerate(spark)]
+                self.path(points, item.get("spark_color", self.ACCENT), 1.0)
+                self.dot(*points[-1], 1.6, item.get("spark_color", self.ACCENT))
+        self.y = top - height - 8
+
+    def takeaways(self, title: str, items: Sequence[tuple]) -> None:
+        """The morning in a few lines: (tag, sentence, colour) each, the tag in a column of its own."""
+        tag_w, size, leading = 50, 9.1, 12.2
+        text_w = self.W - 2 * self.M - tag_w - 26
+        laid = [(tag, self.wrap(text, size, text_w), color) for tag, text, color in items]
+        height = 26 + sum(len(lines) * leading + 6 for _, lines, _ in laid)
+        self.need(height + 6)
+        top = self.y
+        self.rect(self.M, top - height, self.W - 2 * self.M, height, self.SOFT)
+        self.rect(self.M, top - height, 2.5, height, self.ACCENT)
+        self.text(self.M + 14, top - 14, title.upper(), 6.8, True, self.ACCENT, spacing=1.2)
+        y = top - 30
+        for tag, lines, color in laid:
+            self.text(self.M + 14, y, tag.upper(), 6.8, True, color, spacing=0.6)
+            for piece in lines:
+                self.text(self.M + 14 + tag_w, y, piece, size, False, self.INK)
+                y -= leading
+            y -= 6
+        self.y = top - height - 6
+
+    def headline(self, kicker: str, text: str, room: float = 80) -> None:
+        """A section that opens with what it means: a small label, then the point in one bold sentence."""
+        lines = self.wrap(text, 11.5, self.W - 2 * self.M, bold=True)
+        self.need(room + len(lines) * 14)
+        self.gap(16)
+        self.text(self.M, self.y, kicker.upper(), 7, True, self.ACCENT, spacing=1.2)
+        for piece in lines:
+            self.gap(15)
+            self.text(self.M, self.y, piece, 11.5, True, self.INK)
+        self.gap(7)
+        self.line(self.M, self.y, self.W - self.M, self.y, self.RULE, 0.7)
+        self.gap(8)
 
     # Output
     def build(self) -> bytes:
@@ -4956,14 +5167,46 @@ def gbm_design(zone: str, history: dict, gas: Optional[pd.DataFrame], carbon: Op
         return days, np.stack([np.asarray(a, float) for a in inputs], axis=-1), Z(P), lev, spr
 
 
-def gbm_forecast(design: tuple, wanted: Sequence) -> pd.DataFrame:
+GBM_MODELS_FOLDER = "merit_models"      # fitted cross-year models beside the desk, so an update after a restart needn't refit
+GBM_MODELS_ON_DISK = 6
+
+
+def _kept_gbm(folder: Optional[Path], digest: str):
+    """A cross-year model saved by an earlier update for exactly these data, or None."""
+    path = folder / f"cross_{digest}.txt" if folder is not None else None
+    if path is None or not path.is_file():
+        return None
+    try:
+        import lightgbm as lgb
+        return lgb.Booster(model_file=str(path))
+    except Exception:
+        return None
+
+
+def _keep_gbm(folder: Optional[Path], digest: str, booster) -> None:
+    """Save a fitted model for the next update, written whole before it is seen, keeping the newest few."""
+    if folder is None:
+        return
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        partial_file = folder / f"cross_{digest}.tmp"
+        booster.save_model(str(partial_file))
+        partial_file.replace(folder / f"cross_{digest}.txt")
+        for old in sorted(folder.glob("cross_*.txt"), key=lambda p: p.stat().st_mtime)[:-GBM_MODELS_ON_DISK]:
+            old.unlink(missing_ok=True)
+    except Exception:
+        pass                       # a model that can't be saved is simply fitted again next time
+
+
+def gbm_forecast(design: tuple, wanted: Sequence, folder: Optional[Path] = None) -> pd.DataFrame:
     """LightGBM (absolute loss) over every hour held, refitted every GBM_REFIT_DAYS days on a fixed grid: each day is forecast by
-    the model fitted on the days before its block began, as tested."""
+    the model fitted on the days before its block began, as tested. folder: where fitted models are kept between runs."""
     import lightgbm as lgb
     days, F, Y, lev, spr = design
     wanted = pd.DatetimeIndex(wanted)
     out = pd.DataFrame(np.nan, index=wanted, columns=range(24))
     blocks = GBM_ANCHOR + pd.to_timedelta((wanted - GBM_ANCHOR).days // GBM_REFIT_DAYS * GBM_REFIT_DAYS, unit="D")
+    kept, lock = _process_wide("gbm_models", {}), _process_wide("gbm_models_lock", threading.Lock())
     for start in sorted(set(blocks)):
         i = int(days.searchsorted(start))
         X, y = F[:i].reshape(-1, F.shape[2]), Y[:i].ravel()
@@ -4971,8 +5214,22 @@ def gbm_forecast(design: tuple, wanted: Sequence) -> pd.DataFrame:
         rows = days.get_indexer(wanted[blocks == start])
         if ok.sum() < 24 * 120 or (rows < 0).all():
             continue
-        model = lgb.LGBMRegressor(objective="l1", n_estimators=600, learning_rate=0.05, num_leaves=63, min_child_samples=100, subsample=0.8,
-                                  subsample_freq=1, colsample_bytree=0.8, reg_lambda=1.0, random_state=0, verbose=-1).fit(X[ok], y[ok])
+        # A block learns from the same days at every update until the next one begins: the fit is kept, in memory and in folder,
+        # by the exact data it learnt from, so a daily update forecasts the new days without refitting (10 to 17 s with both zones
+        # at once). Revised data refits it. The same booster is used either way, so the forecast is identical.
+        digest = hashlib.blake2b(str(start).encode() + np.ascontiguousarray(X).tobytes() + np.ascontiguousarray(y).tobytes(), digest_size=16).hexdigest()
+        with lock:
+            model = kept.get(digest)
+        if model is None:
+            model = _kept_gbm(folder, digest)
+            if model is None:
+                model = lgb.LGBMRegressor(objective="l1", n_estimators=600, learning_rate=0.05, num_leaves=63, min_child_samples=100, subsample=0.8,
+                                          subsample_freq=1, colsample_bytree=0.8, reg_lambda=1.0, random_state=0, verbose=-1).fit(X[ok], y[ok]).booster_
+                _keep_gbm(folder, digest, model)
+            with lock:
+                kept[digest] = model
+                while len(kept) > 8:
+                    kept.pop(next(iter(kept)))
         rows = rows[rows >= 0]
         out.loc[days[rows]] = lev[rows, None] + spr[rows, None] * model.predict(F[rows].reshape(-1, F.shape[2])).reshape(len(rows), 24)
     return out
@@ -5793,10 +6050,12 @@ KEYS_FILE_NAME = "merit_keys.toml"
 ENTSOE_WINDOW_DAYS = 360
 ENTSOE_GENERATION_WINDOW_DAYS = 31
 ENTSOE_PARALLEL_WINDOWS = 4
-# ENTSO-E takes 4 to 15 s an answer and serves one key's requests side by side (six at once took 11 s, one after another 70 s),
-# so an update asks for everything together. At most this many at a time across the app, well inside its 400 a minute.
+# ENTSO-E takes 4 to 25 s an answer whatever its size (1 Dec 2026: one day 24 s, a year 21 s, an error with no data 12 to 16 s,
+# on a kept-open connection too) and serves one key's requests side by side (six at once took 11 s, one after another 70 s), so
+# an update asks for everything together. But not more than 12: with 13 at once every answer slowed to 46-49 s (or timed out),
+# against 18 s at 12, minutes apart. A morning update makes 12 (ten series, two outage pages), so all start in the first round.
 ENTSOE_MAX_CONCURRENT = 12
-_ENTSOE_SLOTS = _process_wide("entsoe_slots", threading.BoundedSemaphore(ENTSOE_MAX_CONCURRENT))
+_ENTSOE_SLOTS = _process_wide(f"entsoe_slots_{ENTSOE_MAX_CONCURRENT}", threading.BoundedSemaphore(ENTSOE_MAX_CONCURRENT))
 ENTSOE_FALLBACK_WINDOW_DAYS = 30
 RETRY_HTTP_CODES = {429, 500, 502, 503, 504}
 RETRY_WAIT_SECONDS = 1.5
@@ -6204,9 +6463,14 @@ def fetch_gas_routes(start: date, end: date, _json_get_fn=None) -> pd.DataFrame:
                                                          "indicator": "Physical Flow", "periodType": "day", "timezone": "CET"}, _json_get_fn)
     produced = lambda span: _entsog_pages("aggregatedData", {"from": span[0].isoformat(), "to": span[1].isoformat(), "indicator": "Physical Flow",
                                                              "periodType": "day", "adjacentSystemsKey": "Production"}, _json_get_fn)
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        rows = [r for part in pool.map(flow, [(ids[i:i + 25], a, b) for a, b in windows(90) for i in range(0, len(ids), 25)]) for r in part]
-        made = [r for part in pool.map(produced, windows(30)) for r in part]
+    # Every request at once: ENTSOG takes 20 to 60 s for any query it hasn't answered before, whatever its size (smaller ones
+    # were no faster in Dec 2026), so flows and production go together rather than one after the other.
+    flow_jobs = [(ids[i:i + 25], a, b) for a, b in windows(90) for i in range(0, len(ids), 25)]
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        flows = [pool.submit(flow, job) for job in flow_jobs]
+        production = [pool.submit(produced, span) for span in windows(30)]
+        rows = [r for future in flows for r in future.result()]
+        made = [r for future in production for r in future.result()]
     ops = pd.DataFrame(rows)
     if ops.empty:
         raise RuntimeError("ENTSOG returned no flows at the EU's border points.")
@@ -7716,7 +7980,7 @@ def fetch_epf_weather(zone: str, start: date, end: date, _json_get_fn=None, wait
 ENTSOE_OUTAGE_PAGE = 200          # ENTSO-E serves outage notices 200 at a time
 ENTSOE_OUTAGE_MAX_PAGES = 15
 ENTSOE_OUTAGE_MAX_FILES = 4000
-ENTSOE_OUTAGE_BATCH = 3
+ENTSOE_OUTAGE_BATCH = 2           # pages asked at once: France's notices fill two (276 in Dec 2026), and a third was an empty request
 OPEN_HOLIDAYS_BASE = "https://openholidaysapi.org"
 
 
@@ -9288,7 +9552,7 @@ FORECAST_HISTORY_DAYS = (date.today() - GAS_BALANCE_START).days + 30   # ENTSO-E
 STALE_HOURS = {"tradingview": 1.0, "prices": 6.0, "fundamentals": 6.0, "weather": 3.0, "fx": 12.0, "normals": 24.0 * 30.0, "power_weather": 72.0, "ensemble": 6.0, "holidays": 24.0 * 7}
 KEEP_DAYS = {"prices": EPF_HISTORY_DAYS + 30, "load": 90, "generation": 90, "lng": (date.today() - GAS_BALANCE_START).days + 60}
 MAX_UPDATE_WORKERS = 16         # every source of a morning update starts at once; ENTSO-E is capped on its own (ENTSOE_MAX_CONCURRENT)
-OPEN_METEO_WORKERS = 2          # weather gets its own lane: Open-Meteo counts requests per minute
+OPEN_METEO_WORKERS = 4          # weather gets its own lane: Open-Meteo counts requests per minute, and a daily update asks for little
 # When each source publishes something new, in Brussels time. A source fetched after its latest publication is skipped,
 # even on "Update market data", because nothing new can have appeared: (times, weekdays only).
 PUBLICATION_TIMES = {
@@ -9299,6 +9563,7 @@ PUBLICATION_TIMES = {
     "ecb": ((time(16, 15),), True),                          # reference rates, working days
     "auctions": ((time(11, 30), time(14, 0)), True),         # EEX primary auction results
     "daily_output": ((time(6, 0), time(12, 0), time(18, 0)), False),   # Energy-Charts: yesterday's totals settle during the day
+    "entsog": ((time(9, 0), time(13, 0), time(17, 0)), False),        # ENTSOG: operators post yesterday's flows in the morning and revise them
 }
 PUBLICATION_ZONE = "Europe/Brussels"
 TRADING_SESSION = (time(7, 0), time(20, 30))   # Amsterdam time, weekdays: delayed futures prices and settlements move only then
@@ -9307,12 +9572,14 @@ TRADINGVIEW_WORKERS = 2         # TradingView gets its own small lane: asked too
 
 @dataclass
 class UpdateTask:
-    """One source to refresh. fetch runs in a worker thread, so it must not touch the session."""
+    """One source to refresh. fetch runs in a worker thread, so it must not touch the session. feeds: the price forecast uses
+    it, so the forecast starts once every such source of an update is in, without waiting for the others."""
     name: str
     fetch: Callable[[], object]
     apply: Callable[[object], str]
     start: Optional[date] = None
     lane: str = "main"
+    feeds: bool = False
 
 
 def merge_observations(old: Optional[pd.DataFrame], new: pd.DataFrame, keys: Sequence[str],
@@ -9443,6 +9710,19 @@ def _nothing_new(key: str, schedule: str, force) -> bool:
     return skip
 
 
+# Sources ENTSO-E adds to all day long, an hour at a time: asked again within the hour, even on "Update market data", they could
+# only bring back what is held, and each costs a 15 to 25 s ENTSO-E round. Asking every source again still fetches them.
+MIN_REFRESH_HOURS = {"entsoe_load": 1.0, "entsoe_generation": 1.0, "entsoe_outages": 1.0}
+
+
+def _too_recent(key: str, kind: str, force, label: str) -> bool:
+    age = _hours_since(key)
+    if force == "all" or kind not in MIN_REFRESH_HOURS or age is None or age >= MIN_REFRESH_HOURS[kind]:
+        return False
+    st.session_state.setdefault("update_skipped", []).append((label, f"fetched {max(age * 60, 1):.0f} min ago; ENTSO-E adds to it an hour at a time"))
+    return True
+
+
 def tradingview_tasks(force: bool = True, today: Optional[date] = None) -> list[UpdateTask]:
     """Forward curves from TradingView, the default source of marks for every product it lists. Refreshed hourly."""
     today = today or date.today()
@@ -9493,7 +9773,7 @@ def tradingview_tasks(force: bool = True, today: Optional[date] = None) -> list[
     def apply_front(frame: pd.DataFrame) -> str:
         merged = store_observations("tradingview_gas_front", "TradingView TTF front month", frame, {"symbol": "NYMEX:TTF1!"}, ("date", "product"), "date", EPF_HISTORY_DAYS + 30)
         return f"{len(frame)} days fetched, {len(merged)} held, last close {frame['close'].iloc[-1]:.2f} on {pd.Timestamp(frame['date'].iloc[-1]):%d %b}"
-    tasks.append(UpdateTask("TTF front-month history from TradingView", fetch_front, apply_front, lane="tradingview"))
+    tasks.append(UpdateTask("TTF front-month history from TradingView", fetch_front, apply_front, lane="tradingview", feeds=True))
     return tasks
 
 
@@ -9526,6 +9806,8 @@ def plan_update(force=True, today: Optional[date] = None) -> list[UpdateTask]:
         short = extendable and pd.notna(earliest) and earliest.date() > today - timedelta(days=first_days - 35)
         if not short and not _needs_update(full_key, kind, force):
             return
+        if _too_recent(full_key, store_key, force, f"{label}, {name}"):
+            return
         schedule = {"entsoe_price": "prices", "entsoe_load_forecast": "load_forecast", "entsoe_renewable_forecast": "renewable_forecast"}.get(store_key)
         if not short and schedule and held is not None and _nothing_new(full_key, schedule, force):
             return
@@ -9539,9 +9821,9 @@ def plan_update(force=True, today: Optional[date] = None) -> list[UpdateTask]:
         def apply(frame: pd.DataFrame) -> str:
             merged = store_entsoe(full_key, f"{label}, {name}", frame, metadata, keep)
             return f"{len(frame):,} new rows, {len(merged):,} held"
-        tasks.append(UpdateTask(f"{label}, {name}", fetch, apply, start))
+        tasks.append(UpdateTask(f"{label}, {name}", fetch, apply, start, feeds=store_key in ("entsoe_price", "entsoe_load_forecast", "entsoe_renewable_forecast")))
 
-    price_zones = list(dict.fromkeys(list(UPDATE_DEFAULT_ZONES) + [z for z in _live_variants("entsoe_price") if z in ENTSOE_ZONES]))
+    price_zones =list(dict.fromkeys(list(UPDATE_DEFAULT_ZONES) + [z for z in _live_variants("entsoe_price") if z in ENTSOE_ZONES]))
     for zone in price_zones:
         entsoe_task("prices", "entsoe_price", "Day-ahead price", "Day-ahead price", zone, KEEP_DAYS["prices"], PRICE_HISTORY_DAYS, today + timedelta(days=2))
     for store_key, label, series_kind, keep in (("entsoe_load", "Actual load", "Actual load", KEEP_DAYS["load"]),
@@ -9579,9 +9861,11 @@ def plan_update(force=True, today: Optional[date] = None) -> list[UpdateTask]:
             merged = store_observations("gie_alsi", "ALSI LNG terminals", frame, {"scope": "Europe / EU datasets", "country": ""}, ("gasDayStart", "name"), "gasDayStart", KEEP_DAYS["lng"])
             return f"{len(frame):,} new rows, {len(merged):,} held"
         tasks.append(UpdateTask("EU LNG terminals", keyed("gie", lambda: fetch_gie_history("ALSI", keys["gie"], "Europe / EU datasets", lng_start, today)), apply_lng, lng_start))
-    if _needs_update("gas_balance_flows", "fundamentals", force):
-        held = _held_frame("gas_balance_flows")
-        fresh = held is None or _live_item_meta("gas_balance_flows").get("version") != GAS_BALANCE_VERSION
+    held_routes = _held_frame("gas_balance_flows")
+    routes_current = held_routes is not None and _live_item_meta("gas_balance_flows").get("version") == GAS_BALANCE_VERSION
+    if _needs_update("gas_balance_flows", "fundamentals", force) and not (routes_current and _nothing_new("gas_balance_flows", "entsog", force)):
+        held = held_routes
+        fresh = not routes_current
         # ENTSOG revises its provisional figures for some days, so the last ten are read again.
         routes_start = GAS_BALANCE_START if fresh else max(GAS_BALANCE_START, pd.Timestamp(held["day"].max()).date() - timedelta(days=10))
         def apply_routes(frame: pd.DataFrame, fresh=fresh) -> str:
@@ -9676,7 +9960,7 @@ def plan_update(force=True, today: Optional[date] = None) -> list[UpdateTask]:
             merged = store_observations("epf_weather", "Weather forecast two days ahead, for the price forecast", frame, {"zones": grid_zones, "lead_days": EPF_WEATHER_LEAD},
                                         ("time", "zone"), "time") if not frame.empty else held_weather
             return f"{len(frame):,} new hours, {0 if merged is None else len(merged):,} held" + (f". Failed: {'; '.join(failures)}" if failures else "")
-        tasks.append(UpdateTask("Weather for the price forecast", fetch_epf_history, apply_epf_history, lane="open_meteo"))
+        tasks.append(UpdateTask("Weather for the price forecast", fetch_epf_history, apply_epf_history, lane="open_meteo", feeds=True))
     tasks.extend(fundamentals_tasks(force, today, keys, grid_zones))
     held_auctions = _live_dataset_frame("eex_eua_auctions")
     # Dates saved come back as text and new ones arrive as dates, so they are read as dates before comparing (a second update crashed).
@@ -9689,7 +9973,7 @@ def plan_update(force=True, today: Optional[date] = None) -> list[UpdateTask]:
             merged = store_observations("eex_eua_auctions", "EEX EUA primary auction prices", frame, {"source": "EEX public auction report"}, ("date",), "date")
             last = merged.iloc[-1]
             return f"{pd.Timestamp(last['date']):%d %b}: €{float(last['price']):.2f}/t, {len(merged):,} auctions held"
-        tasks.append(UpdateTask("EUA auction prices", lambda: fetch_eua_auctions(today, first_year=first_year if short else None), apply_auctions))
+        tasks.append(UpdateTask("EUA auction prices", lambda: fetch_eua_auctions(today, first_year=first_year if short else None), apply_auctions, feeds=True))
     fx_age = st.session_state.get("fx_updated_at")
     fx_new = force == "all" or fx_age is None or published_since(fx_age, "ecb")
     if force and not fx_new:
@@ -9724,11 +10008,55 @@ def start_update(force=True, tasks: Optional[list[UpdateTask]] = None) -> int:
     planned = plan_update(force) if tasks is None else tasks
     if not planned:
         return 0
-    executors = {"main": ThreadPoolExecutor(max_workers=MAX_UPDATE_WORKERS), "tradingview": ThreadPoolExecutor(max_workers=TRADINGVIEW_WORKERS),
-                 "open_meteo": ThreadPoolExecutor(max_workers=OPEN_METEO_WORKERS), "forecast": ThreadPoolExecutor(max_workers=1)}
-    st.session_state.update_job = {"tasks": planned, "futures": [executors.get(task.lane, executors["main"]).submit(_timed_fetch, task.fetch) for task in planned],
-                                   "executors": executors, "results": {}, "started": perf_counter()}
+    executors: dict = {}
+    st.session_state.update_job = {"tasks": list(planned), "futures": [_lane_pool(executors, task.lane).submit(_timed_fetch, task.fetch) for task in planned],
+                                   "executors": executors, "results": {}, "started": perf_counter(),
+                                   # A market update brings in the price forecast as soon as its own sources are in (collect_update).
+                                   "forecast_planned": tasks is not None}
+    if tasks is None:
+        threading.Thread(target=_warm_forecast_libraries, daemon=True).start()
     return len(planned)
+
+
+LANE_WORKERS = {"main": MAX_UPDATE_WORKERS, "tradingview": TRADINGVIEW_WORKERS, "open_meteo": OPEN_METEO_WORKERS}
+
+
+def _lane_pool(executors: dict, lane: str) -> ThreadPoolExecutor:
+    """One pool per lane, made when first used. Any other lane runs one task at a time in order: each zone's price forecast
+    has its own ("forecast|<zone>"), so zones run side by side while a zone's ranges still follow its forecasts."""
+    if lane not in executors:
+        executors[lane] = ThreadPoolExecutor(max_workers=LANE_WORKERS.get(lane, 1))
+    return executors[lane]
+
+
+def _warm_forecast_libraries() -> None:
+    """Load the price forecast's libraries while the sources are fetched, so the forecast doesn't wait seconds for them."""
+    try:
+        import lightgbm  # noqa: F401
+        from sklearn.linear_model import lars_path_gram  # noqa: F401
+    except Exception:
+        pass
+
+
+def _chain_forecast(job: dict) -> None:
+    """Once every source the price forecast reads is in, start it within the same update: the slow sources it doesn't read
+    (gas flows, outage notices) no longer hold it back."""
+    if job.get("forecast_planned"):
+        return
+    if any(task.feeds and index not in job["results"] for index, task in enumerate(job["tasks"])):
+        return
+    job["forecast_planned"] = True
+    try:
+        extra = epf_tasks()
+    except Exception:
+        extra = []           # the forecast is planned again once the update ends (maybe_forecast)
+    try:
+        st.session_state.epf_planned = live_items().any_version
+    except Exception:
+        pass
+    for task in extra:
+        job["tasks"].append(task)
+        job["futures"].append(_lane_pool(job["executors"], task.lane).submit(_timed_fetch, task.fetch))
 
 
 def _timed_fetch(fetch: Callable[[], object]) -> tuple:
@@ -9766,6 +10094,7 @@ def collect_update() -> bool:
             job["results"][index] = (task.name, True, task.apply(outcome) + took)
         except Exception as exc:
             job["results"][index] = (task.name, False, scrub_secrets(str(exc).split(" Check your internet")[0], secrets) + took)
+    _chain_forecast(job)
     if len(job["results"]) < len(job["tasks"]):
         return False
     for executor in job["executors"].values():
@@ -9825,7 +10154,11 @@ def _update_panel() -> None:
     if total:
         if collect_update():
             st.rerun()
-        st.progress(done / total, text=f"Updating market data, {done} of {total} sources")
+        job = st.session_state.get("update_job") or {}
+        waiting = [task.name for task, future in zip(job.get("tasks", []), job.get("futures", [])) if not future.done()]
+        done, total = update_progress()
+        st.progress(done / total if total else 1.0, text=f"Updating market data, {done} of {total} sources"
+                    + (f". Waiting for {', '.join(waiting)}; everything else is already in use." if 0 < len(waiting) <= 3 else ""))
         return
     if st.button("Update market data", type="primary", key="sidebar_update", width="stretch", help="Uses your saved keys and fetches only what's new."):
         count = start_update(force=True)
@@ -10259,7 +10592,7 @@ def fundamentals_tasks(force: bool, today: date, keys: dict, zones: Sequence[str
         tasks.append(UpdateTask("Weather scenarios", fetch_scenarios, apply_scenarios, lane="open_meteo"))
     for zone in [z for z in zones if z in FUND_NUCLEAR_FIT]:
         key = f"entsoe_outages|{zone}"
-        if not _needs_update(key, "fundamentals", force):
+        if not _needs_update(key, "fundamentals", force) or _too_recent(key, "entsoe_outages", force, f"Nuclear outage notices, {zone}"):
             continue
         def fetch_outages(zone=zone):
             if not keys["entsoe"]:
@@ -13142,7 +13475,69 @@ def run_model_validation(current_trades: pd.DataFrame, current_curves: dict[str,
             raise AssertionError("No trading session runs over a weekend.")
         if not traded_since(datetime(2026, 11, 13, 21, 0, tzinfo=ZoneInfo("Europe/Amsterdam")), datetime(2026, 11, 16, 8, 0, tzinfo=ZoneInfo("Europe/Amsterdam"))):
             raise AssertionError("Monday's session must be noticed.")
-        return "Prices fetched after the auction wait for the next one, ECB rates skip weekends, and futures curves aren't asked for between Friday evening and Monday morning."
+        # ENTSOG: fetched at 13:30, nothing new until 17:00.
+        if published_since(at(2026, 11, 17, 13, 30), "entsog", at(2026, 11, 17, 16, 0)) or not published_since(at(2026, 11, 17, 13, 30), "entsog", at(2026, 11, 17, 17, 30)):
+            raise AssertionError("ENTSOG's gas flows must be asked for again only after its next publication.")
+        return ("Prices fetched after the auction wait for the next one, ENTSOG waits for its next posting, ECB rates skip weekends, and futures curves "
+                "aren't asked for between Friday evening and Monday morning.")
+
+    def check_update_overlaps_forecast() -> str:
+        """An update starts the price forecast once every source it reads is in, once, each zone in its own ordered lane, while
+        slow sources it doesn't read are still being fetched; and the cross-year model is kept between updates."""
+        original, planned = globals()["epf_tasks"], []
+        globals()["epf_tasks"] = lambda: planned.append(1) or [UpdateTask(f"Forecast, {zone}", lambda: 1, lambda v: "ok", lane=f"forecast|{zone}") for zone in ("A", "B")]
+        executors: dict = {}
+        try:
+            job = {"tasks": [UpdateTask("Prices", lambda: 1, lambda v: "", feeds=True), UpdateTask("Gas flows", lambda: 1, lambda v: "")],
+                   "futures": [], "executors": executors, "results": {}, "forecast_planned": False}
+            _chain_forecast(job)
+            if planned or len(job["tasks"]) != 2:
+                raise AssertionError("The forecast must wait until the sources it reads are in.")
+            job["results"][0] = ("Prices", True, "")
+            _chain_forecast(job)
+            _chain_forecast(job)
+            lanes = sorted(lane for lane in executors if lane.startswith("forecast|"))
+            if len(planned) != 1 or len(job["tasks"]) != 4 or lanes != ["forecast|A", "forecast|B"] or any(executors[lane]._max_workers != 1 for lane in lanes):
+                raise AssertionError("Once its sources are in, the forecast must start once, without waiting for the gas flows, each zone in a lane of one.")
+        finally:
+            globals()["epf_tasks"] = original
+            for pool in executors.values():
+                pool.shutdown(wait=True)
+        rng = np.random.default_rng(4)
+        days = pd.date_range("2026-01-05", periods=200)
+        F = rng.normal(0, 1, (200, 24, 3))
+        Y = 2.0 * F[..., 0] + rng.normal(0, 0.1, (200, 24))
+        design, wanted = (days, F, Y, np.zeros(200), np.ones(200)), days[-5:]
+        kept = _process_wide("gbm_models", {})
+        before = set(kept)
+        first = gbm_forecast(design, wanted)
+        added = set(kept) - before
+        again = gbm_forecast(design, wanted)
+        if not added or set(kept) - before != added or not np.allclose(first.to_numpy(), again.to_numpy()):
+            raise AssertionError("The cross-year model must be kept for its block and give the same forecast without refitting.")
+        revised = Y.copy()
+        revised[10] += 5.0
+        gbm_forecast((days, F, revised, np.zeros(200), np.ones(200)), wanted)
+        if not set(kept) - before - added:
+            raise AssertionError("A revision to the days a block learnt from must refit it.")
+        # Kept on disk too: a fresh server (nothing in memory) reads the saved model and forecasts the same without fitting.
+        import lightgbm as lgb
+        other = (days, F, Y + 1.0, np.zeros(200), np.ones(200))
+        with tempfile.TemporaryDirectory() as folder:
+            saved = gbm_forecast(other, wanted, Path(folder))
+            files = sorted(Path(folder).glob("cross_*.txt"))
+            for digest in [k for k in list(kept) if f"cross_{k}.txt" in {f.name for f in files}]:
+                kept.pop(digest, None)
+            fit = lgb.LGBMRegressor.fit
+            lgb.LGBMRegressor.fit = lambda *a, **k: (_ for _ in ()).throw(AssertionError("refitted"))
+            try:
+                loaded = gbm_forecast(other, wanted, Path(folder))
+            finally:
+                lgb.LGBMRegressor.fit = fit
+            if not files or not np.allclose(saved.to_numpy(), loaded.to_numpy()):
+                raise AssertionError("A saved cross-year model must be read back and give the same forecast without refitting.")
+        return ("The forecast starts once its sources are in, once, Germany and France side by side, without waiting for slower sources; the cross-year model "
+                "is kept for its block, in memory and on disk, gives the same forecast without refitting, and is refitted when its data is revised.")
 
     def check_tradingview_batch() -> str:
         class FakeSocket:
@@ -13804,8 +14199,50 @@ def run_model_validation(current_trades: pd.DataFrame, current_curves: dict[str,
         for offset, number in zip(re.findall(rb"(\d{10}) 00000 n", built)[:5], range(1, 6)):
             if not built[int(offset):].startswith(b"%d 0 obj" % number):
                 raise AssertionError("A PDF object is at the wrong position.")
+        # The brief's visual blocks: a gap breaks a line, ticks are round, and every block draws into a valid file.
+        visual = ReportPdf("Test", "Running", "Footer", "Author")
+        visual.path([(0, 0), (1, 1), (float("nan"), float("nan")), (2, 2), (3, 3)], visual.INK)
+        if b"".join(visual.pages[-1]).count(b" m ") != 2 or visual._ticks(3.0, 97.0) != [0.0, 25.0, 50.0, 75.0, 100.0]:
+            raise AssertionError("A missing value must break a chart line in two, and axis ticks must be round numbers.")
+        days = pd.date_range("2026-01-01", periods=30)
+        visual.takeaways("Brief", [("Gas", "word " * 40, visual.ACCENT)])
+        visual.tiles([{"label": "TTF", "value": "€30.00", "change": "+€1.00", "direction": 1, "tone": 1, "sub": "x", "spark": [1, 2, 3, 2]}])
+        visual.headline("Gas", "A point in one bold sentence " * 4)
+        visual.plot(visual.M, visual.y, 300, 150, "Chart €", "unit", [{"x": days, "y": np.r_[np.arange(10.0), np.nan, np.arange(19.0)], "color": visual.ACCENT, "label": "A", "end": "18"}],
+                    [{"x": days, "low": np.zeros(30), "high": np.full(30, 20.0), "color": visual.tint(visual.ACCENT)}],
+                    [{"x": days[-1], "y": 5.0, "low": 2.0, "high": 8.0, "color": visual.LOSS, "text": "5", "label": "Forecast"}])
+        visual.bars(visual.M, 300, 250, "Bars", [("Up", 120.0), ("Down", -80.0)], lambda v: f"{v:+.0f}")
+        visual.dial(visual.M, 200, 150, "Gas", "Leaning bullish", "Low confidence", 0.3, "Led by storage.", visual.GAIN)
+        drawn = visual.build()
+        if b" c " not in drawn or not drawn.rstrip().endswith(b"%%EOF") or drawn.count(b" re f") < 8:     # boxes: takeaways 2, tile 1, bars 2, dial track 3
+            raise AssertionError("The brief's charts, tiles and dials must draw into a valid PDF.")
         return (f"Thresholds fire only when their condition holds and mark what's new. The report runs to {pages} pages with a valid file table, escaped brackets, "
-                "and its table header and footer on each.")
+                "and its table header and footer on each; charts break lines at gaps, use round ticks, and tiles, bars and dials draw into a valid file.")
+
+    def check_brief_story() -> str:
+        """The brief's sentences say what the numbers say: the gap to normal, where normal weather leaves storage, the week's move,
+        the forecast against the last published day, and what wind and residual load are expected to do."""
+        days = pd.date_range("2026-11-01", periods=26)
+        charts = {"storage": {"fill": pd.Series(np.linspace(80.0, 66.6, 26), index=days), "normal_now": 85.0, "band_end": {"average": 40.0}, "start": days[-1],
+                              "paths": {name: pd.Series([end], index=[pd.Timestamp("2027-03-31")]) for name, end in (("Cold", 12.0), ("Normal", 19.0), ("Mild", 26.0))}},
+                  "ttf": {"series": pd.Series([84.456, 84.0, 85.0, 83.2], index=pd.to_datetime(["2026-11-18", "2026-11-20", "2026-11-24", "2026-11-25"])), "contract": "Dec-26"},
+                  "power": {"Germany": {"base": pd.Series([191.8, 190.0], index=pd.to_datetime(["2026-11-28", "2026-11-29"])),
+                                        "forecast": {"day": pd.Timestamp("2026-11-30"), "base": 252.0, "low": 241.0, "high": 299.0},
+                                        "balance": {"ahead": pd.DataFrame({"residual": [27000.0, 47000.0], "residual_low": [25000.0, 44000.0], "residual_high": [29000.0, 50000.0],
+                                                                           "wind": [25000.0, 16000.0]}, index=pd.to_datetime(["2026-11-29", "2026-11-30"])),
+                                                    "recent": pd.DataFrame({"residual": [30000.0], "wind": [20000.0]}, index=pd.to_datetime(["2026-11-28"]))}}},
+                  "reads": {"European gas": {"reading": "Leaning bullish", "confidence": "Low", "score": 0.2, "supporting": [{"name": "Storage against the five-year average"}], "against": []}}}
+        brief = {"alerts": [], "reads": [], "drivers": pd.DataFrame(), "metrics": {}}
+        story = brief_story(brief, charts)
+        said = {tag: text for tag, text, _ in story["takeaways"]}
+        for part, needed in (("Gas", "18.4 pts below the five-year average"), ("Gas", "Normal weather leaves 19% on 31 Mar, against 40%"), ("Gas", "down 1.5% on the week"),
+                             ("Gas", "gas leaning bullish, low confidence"), ("Power", "€252/MWh (80%: €241 to €299), +€62 on Sun 29 Nov"),
+                             ("Power", "residual load at 47 GW against 27 GW as wind goes from 25 to 16 GW")):
+            if needed not in said.get(part, ""):
+                raise AssertionError(f"The brief's {part.lower()} line should say '{needed}': {said.get(part)}")
+        if not story["heads"]["gas"].startswith("Storage 18 pts below normal") or "up €62 at €252" not in story["heads"]["power"]:
+            raise AssertionError(f"Section headlines must carry the point: {story['heads']}")
+        return "On known numbers the brief states the gap to normal, the end-March level, the week's move, the read, and the forecast with the wind and residual load beside it."
 
     def check_signal_themes() -> str:
         storage = [_signal("storage_level", "L", 3.0, 2.0), _signal("storage_pace", "P", 2.0, 2.0), _signal("winter_outlook", "W", 2.0, 2.0), _signal("lng", "G", 1.5)]
@@ -14878,6 +15315,7 @@ def run_model_validation(current_trades: pd.DataFrame, current_curves: dict[str,
         ("Crisis replay by hand", "Risk", check_crisis_replay),
         ("VaR check and Kupiec test", "Risk", check_var_backtest),
         ("Thresholds and PDF", "Morning brief", check_alerts_and_pdf),
+        ("Brief sentences say what the numbers say", "Morning brief", check_brief_story),
         ("Demo merit order", "Demo data", check_demo_merit_order),
         ("Keys file reading", "Saved data", check_keys_file),
         ("Curve files: formats and refusals", "Market data", check_curve_files),
@@ -14902,6 +15340,7 @@ def run_model_validation(current_trades: pd.DataFrame, current_curves: dict[str,
         ("Update: merge keeps revisions and trims", "Market data updates", check_merge_observations),
         ("Update: requests only what's missing", "Market data updates", check_update_plan_is_incremental),
         ("Update: skips sources with nothing new", "Market data updates", check_publication_calendar),
+        ("Update: forecast starts as soon as its sources are in", "Market data updates", check_update_overlaps_forecast),
         ("TradingView: many contracts over one connection", "Market data updates", check_tradingview_batch),
         ("Pages rebuild only what changed", "Market data updates", check_dependency_tracking),
         ("Outlook: weather scenarios share the calendar", "Fundamentals outlook", check_scenario_designs),
@@ -16603,7 +17042,7 @@ def epf_tasks() -> list[UpdateTask]:
                 made.append(frame.rename_axis("day").reset_index())
                 return made[-1]
             keep = lambda frame, zone=zone: f"{len(store_observations(_epf_key('points', zone), f'Price forecasts made by the app, {zone}', frame, {'zone': zone}, ('day',), 'day')):,} days held"
-            tasks.append(UpdateTask(f"Price forecast, {zone}, {part[0]:%d %b %Y} to {part[-1]:%d %b %Y}", run, keep, lane="forecast"))
+            tasks.append(UpdateTask(f"Price forecast, {zone}, {part[0]:%d %b %Y} to {part[-1]:%d %b %Y}", run, keep, lane=f"forecast|{zone}"))
         # The cross-year model, for the same days. All made again once the ten-year history arrives.
         history, gas, carbon, archived = gbm_history(zone)
         held_cross, made_cross = _held_frame(_epf_key("cross", zone)), []
@@ -16612,11 +17051,11 @@ def epf_tasks() -> list[UpdateTask]:
         crossed = set(pd.to_datetime(held_cross["day"])) if held_cross is not None else set()
         cross_todo = [d for d in pd.date_range(max(EPF_FIRST_DAY, prices.index[0] + pd.Timedelta(days=60)), last + pd.Timedelta(days=1)) if d not in crossed or (fresh and d > last)]
         if cross_todo:
-            def cross(zone=zone, history=history, gas=gas, carbon=carbon, todo=cross_todo, made=made_cross) -> pd.DataFrame:
-                made.append(gbm_forecast(gbm_design(zone, history, gas, carbon), todo).add_prefix("h").rename_axis("day").reset_index())
+            def cross(zone=zone, history=history, gas=gas, carbon=carbon, todo=cross_todo, made=made_cross, folder=default_db_path().parent / GBM_MODELS_FOLDER) -> pd.DataFrame:
+                made.append(gbm_forecast(gbm_design(zone, history, gas, carbon), todo, folder).add_prefix("h").rename_axis("day").reset_index())
                 return made[-1]
             keep = lambda frame, zone=zone, archived=archived: f"{len(store_observations(_epf_key('cross', zone), f'Cross-year model forecasts, {zone}', frame, {'zone': zone, 'archive': archived}, ('day',), 'day')):,} days held"
-            tasks.append(UpdateTask(f"Cross-year model, {zone}", cross, keep, lane="forecast"))
+            tasks.append(UpdateTask(f"Cross-year model, {zone}", cross, keep, lane=f"forecast|{zone}"))
         if todo or cross_todo or (held is not None and not done <= ranged):
             def fit(zone=zone, prices=prices, inputs=inputs, held=held, made=made, ranged=ranged, held_cross=held_cross, made_cross=made_cross) -> pd.DataFrame:
                 both = [f for f in (held_cross, *made_cross) if f is not None]
@@ -16627,7 +17066,7 @@ def epf_tasks() -> list[UpdateTask]:
                 return pd.concat([pd.DataFrame(q[k][first:], index=point.index[first:]).add_prefix("h").assign(level=level)
                                   for k, level in enumerate(EPF_LEVELS)]).rename_axis("day").reset_index()
             keep = lambda frame, zone=zone: f"{len(store_observations(_epf_key('ranges', zone), f'Price ranges made by the app, {zone}', frame, {'zone': zone}, ('day', 'level'), 'day')):,} rows held"
-            tasks.append(UpdateTask(f"Price ranges, {zone}", fit, keep, lane="forecast"))
+            tasks.append(UpdateTask(f"Price ranges, {zone}", fit, keep, lane=f"forecast|{zone}"))
     return tasks
 
 
@@ -16714,7 +17153,7 @@ def render_next_day(zones: Sequence[str]) -> None:
         return
     zone = st.selectbox("Zone", usable, key="estimate_zone") if len(usable) > 1 else usable[0]
     result = epf_forecast(zone)
-    running = sum(1 for task in (st.session_state.get("update_job") or {}).get("tasks", []) if task.lane == "forecast")
+    running = sum(1 for task in (st.session_state.get("update_job") or {}).get("tasks", []) if task.lane.startswith("forecast"))
     if not result["ready"] or result["point"] is None:
         need_data_note((result["reason"] if not result["ready"] else f"The forecast for {result['day']:%a %d %b} is being made." if running else
                         f"There's no forecast for {result['day']:%a %d %b} yet: select Update market data once ENTSO-E's load forecast for it is out, by 10:00.")
@@ -17002,7 +17441,7 @@ def build_brief() -> dict:
         warnings_.append("There's no storage data yet. Select Update market data.")
     priced = list(dict.fromkeys(held_products + ["TTF Natural Gas", "French Power Base", "German Power Base"]))
     return {"prices_used": prices_used_lines(priced), "book_note": src_book(), "alerts": threshold_alerts(rules, metrics), "changes": changes, "reads": reads, "pnl_text": pnl_text, "drivers": drivers, "estimates": estimates,
-            "outlook": outlook_text, "warnings": warnings_}
+            "outlook": outlook_text, "warnings": warnings_, "metrics": metrics}
 
 
 BRIEF_BOOK_ITEMS = ("Daily P&L", "1-day VaR, 95%")
@@ -17038,58 +17477,411 @@ def brief_key_points(brief: dict) -> list[tuple[str, str]]:
     return points
 
 
+BRIEF_ZONE_COLORS = {"Germany": ReportPdf.ACCENT, "France": (0.86, 0.45, 0.10)}
+BRIEF_GAS_COLOR = (0.05, 0.55, 0.47)
+BRIEF_SHORT_PRODUCTS = {"French Power Base": "FR base", "French Power Peak": "FR peak", "German Power Base": "DE base", "German Power Peak": "DE peak",
+                        "TTF Natural Gas": "TTF", "NBP Natural Gas": "NBP", "EUA Carbon": "EUA", "API2 Coal": "API2"}
+
+
+def _day(day) -> str:
+    stamp = pd.Timestamp(day)
+    return f"{stamp.day} {stamp:%b}"
+
+
+def _weekday(day) -> str:
+    stamp = pd.Timestamp(day)
+    return f"{stamp:%a} {stamp.day} {stamp:%b}"
+
+
+def brief_charts() -> dict:
+    """What the PDF brief draws, from data the desk already holds. A piece whose data isn't held is left out, so the brief always downloads."""
+    return session_memo("brief_charts", (valuation_date, data_version("snapshots", "trades", "curves")), _brief_charts)
+
+
+def _brief_charts() -> dict:
+    out: dict = {"left_out": []}
+
+    def storage() -> Optional[dict]:
+        fill = _storage_daily(_live_dataset_frame("gie_agsi_history"))
+        if len(fill) < 30:
+            return None
+        series = fill.assign(day=pd.to_datetime(fill["day"])).drop_duplicates("day", keep="last").set_index("day")["fill"].astype(float)
+        last = series.index[-1]
+        earlier = [float(v) for v in (series.get(last - pd.DateOffset(years=k)) for k in range(1, 6)) if v is not None and pd.notna(v)]
+        result = {"fill": series, "normal_now": float(np.mean(earlier)) if len(earlier) >= 3 else None}
+        outlook = winter_outlook()
+        if outlook.get("ready"):
+            band = outlook["band"].assign(day=pd.to_datetime(outlook["band"]["day"]))
+            result["band"] = band
+            same_day = band.loc[band["day"].eq(last), "average"]
+            result["normal_now"] = float(same_day.iloc[0]) if len(same_day) else result["normal_now"]
+            if outlook.get("basis") == "weather":
+                result.update(paths={s["name"]: pd.Series(np.asarray(s["path"], float), index=pd.DatetimeIndex(outlook["days"])) for s in outlook["scenarios"]},
+                              band_end=outlook.get("band_end"), start=pd.Timestamp(outlook["start"]))
+        return result
+
+    def ttf() -> Optional[dict]:
+        history = saved_snapshots()
+        part = history.loc[history["product"].eq("TTF Natural Gas")] if not history.empty else history
+        if len(part) and part["snapshot_date"].nunique() >= 10:      # the curves the book is marked on, so the chart matches the figures
+            held = part.assign(day=pd.to_datetime(part["snapshot_date"]), month=pd.to_datetime(part["delivery_month"]))
+            front = held.loc[held["month"] > held["day"].dt.to_period("M").dt.to_timestamp()].sort_values("month").groupby("day").first().tail(60)
+            return {"series": front["price"].astype(float), "contract": month_contract_label(front["month"].iloc[-1].date())}
+        closes = _live_dataset_frame("tradingview_gas_front")
+        if len(closes) >= 10:
+            series = closes.assign(date=pd.to_datetime(closes["date"])).drop_duplicates("date", keep="last").set_index("date")["close"].astype(float).tail(60)
+            return {"series": series, "contract": "front month"}
+        return None
+
+    def power() -> Optional[dict]:
+        zones = {}
+        for zone, name in (("Germany-Luxembourg", "Germany"), ("France", "France")):
+            if zone not in _live_variants("entsoe_price"):
+                continue
+            base = daily_base_prices(zone_prices(zone))
+            if base.empty:
+                continue
+            entry = {"base": base.tail(30)}
+            forecast = epf_forecast(zone)
+            if forecast.get("ready") and forecast.get("point") is not None:
+                entry["forecast"] = {"day": pd.Timestamp(forecast["day"]), "base": float(forecast["base"]), "low": float(forecast["base_low"]), "high": float(forecast["base_high"])}
+            balance = fund_power(zone) if zone in FUND_ZONES else {}
+            if balance.get("ready"):
+                ahead = balance["outlook"].assign(date=pd.to_datetime(balance["outlook"]["date"])).set_index("date")
+                recent = balance["recent"].assign(date=pd.to_datetime(balance["recent"]["date"])).set_index("date")
+                entry["balance"] = {"ahead": ahead[["residual", "residual_low", "residual_high", "wind"]].head(10), "recent": recent[["residual", "wind"]].tail(10)}
+            zones[name] = entry
+        return zones or None
+
+    for name, build in (("storage", storage), ("ttf", ttf), ("power", power), ("reads", lambda: {k: r["summary"] for k, r in market_reads().items()})):
+        try:
+            value = build()
+        except Exception as exc:          # odd or missing data leaves that chart out; the rest of the brief stands
+            out["left_out"].append(f"{name} ({type(exc).__name__})")
+            continue
+        if value is not None:
+            out[name] = value
+    return out
+
+
+def _value_on(day, *series: pd.Series) -> Optional[float]:
+    """A day's value from the first series that holds it."""
+    for frame in series:
+        if frame is not None and pd.Timestamp(day) in frame.index and pd.notna(frame.loc[pd.Timestamp(day)]):
+            return float(frame.loc[pd.Timestamp(day)])
+    return None
+
+
+def brief_story(brief: dict, charts: dict) -> dict:
+    """What the brief says, written from the numbers it shows: the morning in a few lines, each section's point, and the figures
+    across the top. It states levels, changes and what moved alongside them; it never claims a cause the data can't show."""
+    metrics, story = brief.get("metrics") or {}, {"takeaways": [], "tiles": [], "heads": {}, "lines": {}}
+    takeaways, heads, lines = story["takeaways"], story["heads"], story["lines"]
+    up_down = lambda value: "up" if value > 0 else "down"
+    reads = charts.get("reads") or {}
+    signal = lambda item: re.sub(r"\b(lng|ttf|eua|nbp)\b", lambda m: m[0].upper(), item["name"].lower())
+
+    def verdict(names: Sequence[str], why: bool) -> str:
+        """What Market Read makes of it: each market's reading, and with why, what leads it and what points the other way."""
+        live = [(name, reads[name]) for name in names if name in reads and reads[name]["confidence"] != "None"]
+        if not live:
+            return ""
+        confidence = {summary["confidence"].lower() for _, summary in live}
+        if why and len(live) == 1:      # one market: what leads it and what points the other way
+            name, summary = live[0]
+            text = f"Market Read: {name.replace('European ', '')} {summary['reading'].lower()}" + (f", led by {signal(summary['supporting'][0])}" if summary["supporting"] else "") \
+                   + (f"; {signal(summary['against'][0])} points the other way" if summary["against"] else "")
+        else:                           # several: each market with what leads it
+            text = "Market Read: " + "; ".join(f"{name.replace('European ', '')} {summary['reading'].lower()}"
+                                               + (f" (led by {signal(summary['supporting'][0])})" if why and summary["supporting"] else "") for name, summary in live)
+        return text + (f", {confidence.pop()} confidence." if len(confidence) == 1 else ".")
+
+    if brief["alerts"]:
+        takeaways.append(("Alert", f"{len(brief['alerts'])} of your levels crossed: " + "; ".join(
+            f"{a['metric']} {_metric_text(a['now'], a['unit'])}, {a['condition'].lower()} {_metric_text(a['level'], a['unit'])}" + (" (new today)" if a["new"] else "")
+            for a in brief["alerts"]) + ".", ReportPdf.LOSS))
+
+    # Gas: storage against the five years before, where normal weather leaves it, and the front month
+    gas_text, gas_head = [], []
+    storage, ttf = charts.get("storage"), charts.get("ttf")
+    if storage:
+        fill = storage["fill"]
+        now, day = float(fill.iloc[-1]), fill.index[-1]
+        week_before = fill.loc[:day - pd.Timedelta(days=7)]
+        week = now - float(week_before.iloc[-1]) if len(week_before) else None
+        gap = now - storage["normal_now"] if storage.get("normal_now") is not None else None
+        against = "" if gap is None else (" in line with the five-year average for the date" if abs(gap) < 0.5 else
+                                          f", {abs(gap):.1f} pts {'below' if gap < 0 else 'above'} the five-year average for the date")
+        text = f"EU storage {now:.1f}% full on gas day {_day(day)}{against}" + ("" if week is None else f", {abs(week):.1f} pts {'drawn' if week < 0 else 'added'} in a week") + "."
+        gas_head.append("Storage near normal" if gap is None or abs(gap) < 3 else f"Storage {abs(gap):.0f} pts {'below' if gap < 0 else 'above'} normal")
+        if storage.get("paths") and storage.get("band_end"):
+            end, usual = float(storage["paths"]["Normal"].iloc[-1]), float(storage["band_end"]["average"])
+            text += f" Normal weather leaves {end:.0f}% on 31 Mar, against {usual:.0f}% on average."
+            gas_head.append(f"on course for {end:.0f}% by end-March (normally {usual:.0f}%)")
+        gas_text.append(text)
+    if ttf:
+        series = ttf["series"]
+        last, day = float(series.iloc[-1]), series.index[-1]
+        earlier = series.loc[:day - pd.Timedelta(days=7)]
+        if len(earlier):
+            move = (last / float(earlier.iloc[-1]) - 1.0) * 100.0
+            gas_text.append(f"TTF {ttf['contract']} {fmt_price(last)} on {_day(day)}, {up_down(move)} {abs(move):.1f}% on the week.")
+            gas_head.append(f"TTF {up_down(move)} {abs(move):.1f}% on the week")
+    if gas_text:
+        takeaways.append(("Gas", " ".join(gas_text + [verdict(["European gas"], False)]).strip(), BRIEF_GAS_COLOR))
+        lines["gas"] = verdict(["European gas"], True)
+        said = ", ".join(gas_head[:2]) + ("; " + gas_head[2] if len(gas_head) > 2 else "")
+        heads["gas"] = said[:1].upper() + said[1:] + "."
+
+    # Power: tomorrow's forecast against the last published day, with what wind and residual load are expected to do
+    power = charts.get("power") or {}
+    parts, power_head = [], ""
+    for name, entry in power.items():
+        base = entry["base"]
+        last_day, last_value = base.index[-1], float(base.iloc[-1])
+        forecast = entry.get("forecast")
+        balance = entry.get("balance") or {}
+        ahead, recent = balance.get("ahead"), balance.get("recent")
+        if forecast and forecast["day"] > last_day:
+            change = forecast["base"] - last_value
+            text = (f"{name} {_weekday(forecast['day'])} seen at {fmt_price(forecast['base'], 0)}/MWh (80%: {fmt_price(forecast['low'], 0)} to {fmt_price(forecast['high'], 0)}), "
+                    f"{fmt_price(change, 0, signed=True)} on {_weekday(last_day)}")
+            residual = [_value_on(d, ahead["residual"] if ahead is not None else None, recent["residual"] if recent is not None else None) for d in (forecast["day"], last_day)]
+            wind = [_value_on(d, ahead["wind"] if ahead is not None else None, recent["wind"] if recent is not None else None) for d in (forecast["day"], last_day)]
+            if None not in residual and abs(residual[0] - residual[1]) >= 1000:
+                text += f", with residual load at {residual[0] / 1000:.0f} GW against {residual[1] / 1000:.0f} GW"
+                if None not in wind and abs(wind[0] - wind[1]) >= 2000:
+                    text += f" as wind goes from {wind[1] / 1000:.0f} to {wind[0] / 1000:.0f} GW"
+            parts.append(text + ".")
+            if not power_head or abs(change) > abs(power_head[1]):
+                tail = f", wind {'down' if wind[0] < wind[1] else 'up'} to {wind[0] / 1000:.0f} GW" if None not in wind and abs(wind[0] - wind[1]) >= 2000 else ""
+                power_head = (f"{name}'s {pd.Timestamp(forecast['day']):%A} seen {up_down(change)} {fmt_price(abs(change), 0)} at {fmt_price(forecast['base'], 0)}{tail}.", change)
+        elif len(base) >= 2:
+            parts.append(f"{name} base {fmt_price(last_value, 0)} on {_weekday(last_day)}, {fmt_price(last_value - float(base.iloc[-2]), 0, signed=True)} on the day.")
+    power_reads = [name for name in reads if name != "European gas"]
+    if parts:
+        takeaways.append(("Power", " ".join(parts + [verdict(power_reads, False)]).strip(), ReportPdf.ACCENT))
+        heads["power"] = power_head[0] if power_head else parts[0]
+    outlook, lower, higher = [], [], []
+    for name, entry in power.items():
+        balance = entry.get("balance")
+        if balance and len(balance["recent"]) >= 5 and len(balance["ahead"]) >= 5:
+            ahead, before = balance["ahead"]["residual"].head(5).mean(), balance["recent"]["residual"].tail(5).mean()
+            outlook.append(f"{name} {ahead / 1000:.0f} GW against {before / 1000:.0f} GW")
+            (lower if ahead < 0.95 * before else higher if ahead > 1.05 * before else []).append(name)
+    meaning = " ".join(filter(None, [f"Less is left for gas and coal plants in {' and '.join(lower)}, which usually eases prices." if lower else "",
+                                     f"More is left for them in {' and '.join(higher)}, which usually lifts prices." if higher else ""]))
+    said = ("Residual load (what wind and sun leave for other plants) over the next five days against the last five: " + "; ".join(outlook) + "." if outlook else "")
+    lines["power"] = " ".join(filter(None, [said, meaning, verdict(power_reads, True)]))
+
+    # The book: the day's result, what drove it, and the risk
+    pnl, var = metrics.get("Daily P&L"), metrics.get("1-day VaR, 95%")
+    drivers = brief["drivers"] if isinstance(brief.get("drivers"), pd.DataFrame) else pd.DataFrame()
+    moved = drivers.loc[drivers["total"].abs() > 0.5].assign(size=lambda f: f["total"].abs()).sort_values("size", ascending=False) if not drivers.empty else drivers
+    if pnl:
+        text = f"{fmt_money(pnl['now'])} on the day" + (f" ({pnl['now_text']})" if pnl.get("now_text") else "")
+        if not moved.empty:
+            top = moved.iloc[0]
+            share = float(top["total"]) / pnl["now"] if pnl["now"] else 0.0
+            label = f"{top['product']} {month_contract_label(pd.Timestamp(top['delivery_month']).date())}"
+            position = (f"{'long' if top['net_mwh'] > 0 else 'short'} {abs(top['net_mwh']):,.0f} MWh, "
+                        f"mark {'up' if top['mark_change'] > 0 else 'down'} {fmt_price(abs(float(top['mark_change'])))}")
+            if 0.5 <= share <= 1.02:          # the biggest contract made most of the result
+                text += f", {'all' if share > 0.98 else f'{share:.0%}'} of it from {label} ({position})"
+                heads["book"] = f"{fmt_money(pnl['now'])} on the day, led by {label}."
+            else:                             # contracts pulled different ways: name the biggest and say it was offset
+                text += f"; the largest move was {fmt_money(float(top['total']))} on {label} ({position}), {'partly offset' if share > 1.02 else 'with the rest'} elsewhere"
+                heads["book"] = f"{fmt_money(pnl['now'])} on the day; the largest move, {fmt_money(float(top['total']))}, on {label}."
+        else:
+            heads["book"] = f"{fmt_money(pnl['now'])} on the day."
+        text += "." + (f" 1-day VaR (95%) {fmt_money(var['now'], signed=False)}." if var else "")
+        takeaways.append(("Book", text, ReportPdf.GAIN if pnl["now"] > 0 else ReportPdf.LOSS if pnl["now"] < 0 else ReportPdf.GRAY))
+    story["bars"] = [(f"{BRIEF_SHORT_PRODUCTS.get(r['product'], r['product'])} {month_contract_label(pd.Timestamp(r['delivery_month']).date())}", float(r["total"]))
+                     for _, r in moved.head(6).iterrows()] if not moved.empty else []
+
+    # Market Read: what changed since the last saved read makes the section's point
+    if brief["reads"]:
+        key = next(k for k in brief["reads"][0] if k.startswith("Read, "))
+        turned = [f"{r['Market']} now {str(r[key]).lower()} (was {str(r['Previous read']).split(' (')[0].lower()})" for r in brief["reads"] if r["Changed"]]
+        steady = [f"{r['Market'].replace('European ', '')} {'still ' if turned else ''}{str(r[key]).lower()}" for r in brief["reads"] if not r["Changed"]]
+        said = "; ".join(turned + ([", ".join(steady)] if steady else [])) if turned else "No change since the last read: " + ", ".join(steady)
+        heads["read"] = said[:1].upper() + said[1:] + "."
+
+    # Figures across the top
+    def tile(label: str, name: str, value: Callable, change: Callable, sub: Callable, spark=None, color=None) -> None:
+        reading = metrics.get(name)
+        if not reading:
+            return
+        delta = reading["now"] - reading["before"] if reading.get("before") is not None else None
+        story["tiles"].append({"label": label, "value": value(reading["now"]), "change": change(delta) if delta is not None else "", "direction": 0 if delta is None or abs(delta) < 1e-9 else (1 if delta > 0 else -1),
+                               "tone": 0 if delta is None else (1 if delta > 0 else -1 if delta < 0 else 0), "sub": sub(reading), "spark": list(spark) if spark is not None else [],
+                               "spark_color": color or ReportPdf.ACCENT})
+    contract = (metrics.get("TTF nearest month") or {}).get("basis", "").split(" ")[0]
+    tile("TTF " + contract, "TTF nearest month", fmt_price, lambda d: fmt_price(d, signed=True), lambda r: f"curve of {_day(r['as_of'])}",
+         ttf["series"].tail(30) if ttf else None, BRIEF_GAS_COLOR)
+    tile("EU storage", "EU storage fill", lambda v: f"{v:.1f}%", lambda d: fmt_signed(d, 1, " pts"), lambda r: f"gas day {_day(r['as_of'])}",
+         storage["fill"].tail(30) if storage else None, BRIEF_GAS_COLOR)
+    for name, label, zone in (("German day-ahead base", "Germany base", "Germany"), ("French day-ahead base", "France base", "France")):
+        tile(label, name, fmt_price, lambda d: fmt_price(d, signed=True), lambda r: f"delivery {_weekday(r['as_of'])}",
+             power[zone]["base"] if zone in power else None, BRIEF_ZONE_COLORS[zone])
+    if pnl:
+        story["tiles"].append({"label": "Book P&L", "value": fmt_money(pnl["now"]), "change": "", "direction": 0, "tone": 0,
+                               "sub": f"VaR 95% {fmt_money(var['now'], signed=False)}" if var else pnl.get("now_text", ""), "spark": []})
+    return story
+
+
 def brief_pdf(brief: dict) -> bytes:
-    """The morning brief as a styled A4 report: masthead, summary, numbered sections, appendix and notes."""
+    """The morning brief as a two-page A4 report: what matters in a few lines, the figures, then gas, power, the book and the reads,
+    each opening with its point and a chart."""
+    charts = brief_charts()
+    story = brief_story(brief, charts)
     prepared = datetime.now(ZoneInfo("Europe/Paris"))
     book = "; ".join(text for _, text in brief["book_note"]) or "No trades"
     pdf = ReportPdf("Merit morning brief", f"European gas and power, {valuation_date:%d %b %Y}",
-                    f"Merit desk  |  Morning brief  |  {valuation_date:%a %d %b %Y}", AUTHOR)
+                    f"Merit desk  |  Morning brief  |  {valuation_date:%a %d %b %Y}  |  by {AUTHOR}", AUTHOR)
     pdf.masthead("Morning brief", "European gas and power", f"{valuation_date:%A %d %B %Y}",
-                 [("Valuation", f"{valuation_date:%a %d %b %Y}"), ("Data", "Demo market" if demo_mode() else "Live"), ("Book", book),
-                  ("Prepared", f"{prepared:%d %b %Y, %H:%M} Paris"), ("By", AUTHOR)], badge="Demo data" if demo_mode() else "")
+                 [("Data", "Demo market" if demo_mode() else "Live"), ("Book", book), ("Prepared", f"{prepared:%d %b %Y, %H:%M} Paris"), ("By", AUTHOR)],
+                 badge="Demo data" if demo_mode() else "", band=100)
     for note in brief["warnings"]:
         pdf.callout(note, pdf.AMBER, (1.0, 0.965, 0.89))
-    sections = iter(range(1, 20))
-    number = lambda: f"{next(sections):02d}"
-    points = brief_key_points(brief)
-    if points:
-        pdf.section(number(), "Summary")
-        pdf.key_points(points)
-    if brief["alerts"]:
-        pdf.section(number(), "Thresholds crossed")
-        for a in brief["alerts"]:
-            pdf.callout(f"{_metric_text(a['now'], a['unit'])}, {a['condition'].lower()} your level of {_metric_text(a['level'], a['unit'])}.",
-                        pdf.LOSS, (0.995, 0.93, 0.92), lead=a["metric"], tag="New today" if a["new"] else "")
-    if brief["changes"]:
-        tone = lambda v: pdf.GAIN if v is not None and v > 0 else pdf.LOSS if v is not None and v < 0 else pdf.INK
-        pdf.table([("Item", 0.31, "left"), ("Now", 0.25, "right"), ("Before", 0.25, "right"), ("Change", 0.19, "right")],
-                  [[r["Item"], {"text": r["Now"], "sub": r["Now, as of"], "bold": True},
-                    {"text": r["Before"] or "None", "sub": r["Before, as of"], "color": pdf.INK if r["Before"] else pdf.GRAY},
-                    {"text": r["Change"], "color": tone(r.get("_change")), "bold": True}] for r in brief["changes"]], heading=(number(), "What changed"))
-    if brief["reads"]:
-        read_key = next(k for k in brief["reads"][0] if k.startswith("Read, "))
-        pdf.table([("Market", 0.27, "left"), (read_key, 0.27, "left"), ("Confidence", 0.18, "left"), ("Previous read", 0.28, "left")],
-                  [[r["Market"], {"text": str(r[read_key]) + ("  (changed)" if r["Changed"] else ""), "bold": True}, str(r["Confidence"]),
-                    {"text": str(r["Previous read"]), "color": pdf.GRAY}] for r in brief["reads"]], heading=(number(), "Market read"))
-    if brief["pnl_text"]:
-        pdf.section(number(), "P&L")
-        pdf.paragraph(brief["pnl_text"])
-    if brief["estimates"]:
-        pdf.table([("Zone", 0.22, "left"), ("Delivery day", 0.17, "left"), ("Estimate", 0.12, "right"), ("80% range", 0.17, "right"), ("Latest published day", 0.32, "left")],
-                  [[r["Zone"], r["Day"], {"text": r["Estimate"], "bold": True}, r["80% range"], {"text": r["Latest published day"], "color": pdf.GRAY}] for r in brief["estimates"]],
-                  heading=(number(), "Next-day power price estimate"))
-    if brief["outlook"]:
-        pdf.section(number(), "Winter storage")
-        pdf.paragraph(brief["outlook"])
-    pdf.table([("Product", 0.35, "left"), ("Priced with", 0.65, "left")],
-              [[product, {"text": detail, "color": pdf.GRAY}] for product, detail in brief["prices_used"]], size=8.2, heading=("A", "Appendix: prices used"))
-    pdf.need(60)
+    if story["takeaways"]:
+        pdf.takeaways("The morning in brief", story["takeaways"])
+    if story["tiles"]:
+        pdf.tiles(story["tiles"])
+    usable = pdf.W - 2 * pdf.M
+
+    # Market Read: the desk's read of each market, at a glance, before the detail
+    reads = charts.get("reads") or {}
+    shown = list(reads.items())[:3]
+    if shown:
+        pdf.headline("Market read", story["heads"].get("read", "Market read"), room=104)
+        changed = {r["Market"]: str(r["Previous read"]).split(" (")[0] for r in brief["reads"] if r["Changed"]}
+        pdf.need(66)
+        top, width = pdf.y, (usable - 2 * 18) / len(shown)
+        for i, (name, summary) in enumerate(shown):
+            tone = pdf.GAIN if summary["score"] >= 0.15 else pdf.LOSS if summary["score"] <= -0.15 else pdf.GRAY
+            lead = re.sub(r"\b(lng|ttf|eua|nbp)\b", lambda m: m[0].upper(), summary["supporting"][0]["name"].lower()) if summary["supporting"] else ""
+            pdf.dial(pdf.M + i * (width + 18), top, width, name, summary["reading"], f"{summary['confidence']} confidence" if summary["confidence"] != "None" else "Too little data",
+                     summary["score"], (f"Was {changed[name].lower()}. " if name in changed else "") + (f"Led by {lead}." if lead and summary["confidence"] != "None" else ""), tone)
+        pdf.y = top - 62
+
+    def pair(height: float, left: Optional[Callable], right: Optional[Callable], split: float = 0.58) -> None:
+        drawn = [d for d in (left, right) if d is not None]
+        if not drawn:
+            return
+        pdf.need(height + 4)
+        top = pdf.y
+        if len(drawn) == 1:
+            drawn[0](pdf.M, top, usable, height)
+        else:
+            left(pdf.M, top, usable * split - 10, height)
+            right(pdf.M + usable * split + 10, top, usable * (1 - split) - 10, height)
+        pdf.y = top - height
+
+    def note(text: str) -> None:
+        if text:
+            pdf.gap(2)
+            pdf.paragraph(text, 7.8, pdf.GRAY, 1.4)
+
+    # Gas
+    storage, ttf = charts.get("storage"), charts.get("ttf")
+    if storage or ttf:
+        pdf.headline("Gas", story["heads"].get("gas", "European gas"), room=190)
+
+        def storage_chart(x: float, top: float, w: float, h: float) -> None:
+            fill = storage["fill"]
+            if "band" in storage:
+                band = storage["band"]
+                this = fill.loc[band["day"].min():]
+                series = [{"x": band["day"], "y": band["average"], "color": pdf.GRAY, "width": 0.9, "dash": (2.5, 2), "label": "5-year average"},
+                          {"x": this.index, "y": this.to_numpy(), "color": pdf.ACCENT, "width": 1.7, "label": "This winter"}]
+                marks = []
+                if storage.get("paths"):
+                    normal = storage["paths"]["Normal"]
+                    series.append({"x": [storage["start"], *normal.index], "y": [float(this.iloc[-1]), *normal.to_numpy()], "color": pdf.ACCENT, "width": 1.1,
+                                   "dash": (3, 2), "label": "Normal weather", "end": f"Normal {normal.iloc[-1]:.0f}%"})
+                    for name, color in (("Cold", pdf.LOSS), ("Mild", pdf.GAIN)):
+                        path = storage["paths"][name]
+                        marks.append({"x": path.index[-1], "y": float(path.iloc[-1]), "color": color, "text": f"{name} {path.iloc[-1]:.0f}%"})
+                ticks = [(d, f"{d:%b}") for d in pd.date_range(band["day"].min(), band["day"].max(), freq="MS")]
+                pdf.plot(x, top, w, h, "EU storage", "% full", series, [{"x": band["day"], "low": band["low"], "high": band["high"], "color": pdf.tint(pdf.GRAY, 0.2)}],
+                         marks, ticks, lambda v: f"{v:.0f}", right=48 if storage.get("paths") else 4)
+            else:
+                shown = fill.tail(180)
+                usual = pd.Series([np.nanmean([fill.get(d - pd.DateOffset(years=k), np.nan) for k in range(1, 6)]) for d in shown.index], index=shown.index)
+                pdf.plot(x, top, w, h, "EU storage", "% full", [{"x": usual.index, "y": usual.to_numpy(), "color": pdf.GRAY, "width": 0.9, "dash": (2.5, 2), "label": "5-year average"},
+                                                             {"x": shown.index, "y": shown.to_numpy(), "color": pdf.ACCENT, "width": 1.7, "label": "This year"}], fmt=lambda v: f"{v:.0f}")
+
+        def ttf_chart(x: float, top: float, w: float, h: float) -> None:
+            series = ttf["series"]
+            pdf.plot(x, top, w, h, "TTF " + ttf["contract"], "EUR/MWh", [{"x": series.index, "y": series.to_numpy(), "color": BRIEF_GAS_COLOR, "width": 1.5,
+                                                                           "end": f"{series.iloc[-1]:.1f}"}], fmt=lambda v: f"{v:.0f}", right=26)
+
+        pair(150, storage_chart if storage else None, ttf_chart if ttf else None)
+        note(story["lines"].get("gas", ""))
+
+    # Power
+    power = charts.get("power") or {}
+    if power:
+        pdf.headline("Power", story["heads"].get("power", "Day-ahead power"), room=190)
+
+        def price_chart(x: float, top: float, w: float, h: float) -> None:
+            series, marks = [], []
+            for name, entry in power.items():
+                color = BRIEF_ZONE_COLORS[name]
+                series.append({"x": entry["base"].index, "y": entry["base"].to_numpy(), "color": color, "width": 1.4, "label": name})
+                if entry.get("forecast"):
+                    f = entry["forecast"]
+                    marks.append({"x": f["day"], "y": f["base"], "low": f["low"], "high": f["high"], "color": color, "text": f"{f['base']:.0f}"})
+            if marks:
+                marks[0]["label"] = "Forecast, 80%"
+            pdf.plot(x, top, w, h, "Day-ahead base", "EUR/MWh", series, (), marks, fmt=lambda v: f"{v:.0f}", right=24)
+
+        def residual_chart(x: float, top: float, w: float, h: float) -> None:
+            series, bands = [], []
+            for name, entry in power.items():
+                balance = entry.get("balance")
+                if not balance:
+                    continue
+                color, recent, ahead = BRIEF_ZONE_COLORS[name], balance["recent"], balance["ahead"]
+                bands.append({"x": ahead.index, "low": ahead["residual_low"] / 1000, "high": ahead["residual_high"] / 1000, "color": pdf.tint(color, 0.16)})
+                series.append({"x": recent.index, "y": recent["residual"].to_numpy() / 1000, "color": color, "width": 1.4, "label": name})
+                series.append({"x": [recent.index[-1], *ahead.index], "y": [recent["residual"].iloc[-1] / 1000, *(ahead["residual"].to_numpy() / 1000)], "color": color, "width": 1.1, "dash": (3, 2)})
+            series.append({"x": [], "y": [], "color": pdf.GRAY, "dash": (3, 2), "label": "Outlook, 80%"})
+            pdf.plot(x, top, w, h, "Residual load", "GW", series, bands, fmt=lambda v: f"{v:.0f}")
+
+        has_balance = any(entry.get("balance") for entry in power.values())
+        pair(150, price_chart, residual_chart if has_balance else None)
+        note(story["lines"].get("power", ""))
+
+    # The book
+    pnl, var = (brief.get("metrics") or {}).get("Daily P&L"), (brief.get("metrics") or {}).get("1-day VaR, 95%")
+    if pnl:
+        height = max(22 + 13 * len(story["bars"]), 84)       # room for the figures beside the bars
+        pdf.headline("Your book", story["heads"].get("book", "The book"), room=height + 30)
+        pdf.need(height + 6)
+        top = pdf.y
+        if story["bars"]:
+            pdf.bars(pdf.M, top, usable * 0.6, "P&L by contract", story["bars"], lambda v: fmt_money(v))
+        x = pdf.M + usable * 0.66
+        for i, (label, value, color) in enumerate([("P&L on the day", fmt_money(pnl["now"]), pdf.GAIN if pnl["now"] > 0 else pdf.LOSS if pnl["now"] < 0 else pdf.INK),
+                                                    ("1-day VaR, 95%", fmt_money(var["now"], signed=False) if var else "n/a", pdf.INK)]):
+            pdf.text(x, top - 8 - i * 30, label.upper(), 6.2, True, pdf.GRAY, spacing=0.5)
+            pdf.text(x, top - 22 - i * 30, value, 13, True, color)
+        pdf.text(x, top - 72, book, 6.8, False, pdf.GRAY)
+        pdf.y = top - height
+
+    # Notes
+    pdf.need(46)
     pdf.gap(10)
     pdf.line(pdf.M, pdf.y, pdf.W - pdf.M, pdf.y)
-    pdf.gap(4)
-    pdf.paragraph("Day-ahead, storage, weather and FX figures come from ENTSO-E, GIE, Open-Meteo and the ECB. Reads, estimates and projections are simple models "
-                  "with the limits shown in the app; check their track record before relying on them. Screening analysis, not investment advice."
-                  + (f" Demo market built from real closes of {DEMO_ANCHOR_DAY:%d %b %Y}: no price here is live." if demo_mode() else ""), 7.5, pdf.GRAY, 1.5)
+    pdf.gap(2)
+    priced = "; ".join(f"{product} {detail}" for product, detail in brief["prices_used"])
+    pdf.paragraph("Sources: ENTSO-E (day-ahead prices, load, wind and solar), GIE (storage), Open-Meteo (weather), the desk's saved curves (TTF and marks), the ECB (FX). "
+                  f"Prices used: {priced}. Forecasts and reads are simple models: their record is on the Forecast Accuracy and Market Read pages. "
+                  "Screening analysis, not investment advice."
+                  + (f" Demo market built from real closes of {DEMO_ANCHOR_DAY:%d %b %Y}: no price here is live." if demo_mode() else "")
+                  + (f" Left out for lack of data: {', '.join(charts['left_out'])}." if charts.get("left_out") else ""), 6.8, pdf.GRAY, 1.4)
     return pdf.build()
 
 
