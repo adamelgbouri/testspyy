@@ -18578,7 +18578,7 @@ def brief_report_html(brief: dict) -> str:
             f'<div class="rpt-callout alert"><b>{esc(a["metric"])}</b> {esc(_metric_text(a["now"], a["unit"]))}, {esc(a["condition"].lower())} your level of '
             f'{esc(_metric_text(a["level"], a["unit"]))}.' + (' <span class="tag">New today</span>' if a["new"] else "") + "</div>" for a in brief["alerts"])))
     if brief["changes"]:
-        rows = [[esc(r["Item"]), _rpt_value(r["Now"], r["Now, as of"]), _rpt_value(r["Before"], r["Before, as of"]) if r["Before"] else '<span class="when">None</span>',
+        rows = [[esc(r["Item"]), _rpt_value(r["Now"], r["Now, as of"]), _rpt_value(r["Before"], r["Before, as of"]) if r["Before"] else '—<span class="when">no earlier value</span>',
                  f'<span class="{tone_of(r["_change"]) if r.get("_change") is not None else ""}">{esc(r["Change"])}</span>'] for r in brief["changes"]]
         sections.append(("What changed", _rpt_table([("Item", ""), ("Now", "num"), ("Before", "num"), ("Change", "num")], rows)))
     if brief["reads"]:
