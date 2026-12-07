@@ -1,0 +1,52 @@
+# Merit: market data and forecasts, updated by GitHub and shared with the app on Streamlit Cloud.
+# Written by: python etttr.py --setup-github
+# Keys: Settings > Secrets and variables > Actions > New repository secret: ENTSOE_API_TOKEN and GIE_API_KEY.
+name: Merit data update
+
+on:
+  schedule:
+    - cron: "37 6 * * *"     # 07:37 Paris in winter, 08:37 in summer: after the morning publications
+    - cron: "52 12 * * *"    # 13:52 Paris in winter, 14:52 in summer: after the day-ahead auction
+  workflow_dispatch:         # Actions > Merit data update > Run workflow, to update now
+
+permissions:
+  contents: write            # to publish the snapshot as a release file
+
+concurrency:
+  group: merit-data
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install
+        run: pip install -r requirements.txt
+      - name: Keep the fitted models between runs
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/merit/merit_models
+          key: merit-models-${{ github.run_id }}
+          restore-keys: merit-models-
+      - name: Restore the last snapshot, update it, write the new one
+        env:
+          MERIT_DB_PATH: ${{ runner.temp }}/merit/merit_desk.db
+          ENTSOE_API_TOKEN: ${{ secrets.ENTSOE_API_TOKEN }}
+          GIE_API_KEY: ${{ secrets.GIE_API_KEY }}
+          TZ: Europe/Paris
+        run: |
+          mkdir -p "${{ runner.temp }}/merit"
+          python etttr.py --update --snapshot
+      - name: Publish it for the app
+        if: ${{ !cancelled() && hashFiles('merit_snapshot.db.gz') != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view merit-data >/dev/null 2>&1 || gh release create merit-data --title "Merit data" --notes "Market data and forecasts for the Merit app, replaced at each update."
+          gh release upload merit-data merit_snapshot.db.gz --clobber
