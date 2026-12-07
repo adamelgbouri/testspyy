@@ -6077,6 +6077,8 @@ _ENTSOE_SLOTS = _process_wide(f"entsoe_slots_{ENTSOE_MAX_CONCURRENT}", threading
 ENTSOE_FALLBACK_WINDOW_DAYS = 30
 RETRY_HTTP_CODES = {429, 500, 502, 503, 504}
 RETRY_WAIT_SECONDS = 1.5
+ENTSOE_BUSY_CODES = {500, 502, 503, 504, 599}   # 599: ENTSO-E's gateway stopped waiting for its own database, which happens when it is busy
+ENTSOE_BUSY_WAITS = (10.0, 30.0)                 # a busy ENTSO-E is asked again after these pauses before a window counts as failed
 ENTSOE_MAX_DAYS = 1530
 ECB_FX_BASE = "https://data-api.ecb.europa.eu/service/data/EXR"
 OPEN_METEO_ARCHIVE_BASE = "https://archive-api.open-meteo.com/v1/archive"
@@ -7550,6 +7552,9 @@ def _entsoe_error_message(exc: ProviderHTTPError) -> str:
         return "ENTSO-E rejected the token (HTTP 401). Check that it is correct and that REST access is enabled on your account."
     if exc.status == 429:
         return "ENTSO-E is rate-limiting requests (HTTP 429). Wait a minute and try again."
+    if exc.status in ENTSOE_BUSY_CODES:
+        return (f"ENTSO-E's server was too busy to answer (HTTP {exc.status}), even when asked again. "
+                "This is on ENTSO-E's side and usually passes: the next update asks again.")
     try:
         root = _safe_xml_root(exc.body)
         reason = _xml_text(root, ["text"])
@@ -7631,19 +7636,26 @@ def fetch_entsoe_series(token: str, series_kind: str, zone_name: str,
             "periodEnd": datetime.combine(window_end, time.min, tzinfo=zone).astimezone(timezone.utc).strftime("%Y%m%d%H%M"),
             "securityToken": token.strip(),
         })
-        try:
-            with _ENTSOE_SLOTS:
-                body, _ = request_http(ENTSOE_BASE, params=params, headers={"Accept": "application/xml, application/zip, */*"})
-            return parse_entsoe_xml(body, parser_kind), ""
-        except ProviderHTTPError as exc:
-            message = _entsoe_error_message(exc)
-            if "no matching data" not in message.casefold():
-                raise RuntimeError(message) from None
-            return None, message
-        except RuntimeError as exc:
-            if "no matching data" not in str(exc).casefold():
-                raise
-            return None, str(exc)
+        for wait in (*ENTSOE_BUSY_WAITS, None):     # a busy server or a timeout is asked again, outside the request slots
+            try:
+                with _ENTSOE_SLOTS:
+                    body, _ = request_http(ENTSOE_BASE, params=params, headers={"Accept": "application/xml, application/zip, */*"})
+                return parse_entsoe_xml(body, parser_kind), ""
+            except ProviderHTTPError as exc:
+                if exc.status in ENTSOE_BUSY_CODES and wait is not None:
+                    sleep(wait)
+                    continue
+                message = _entsoe_error_message(exc)
+                if "no matching data" not in message.casefold():
+                    raise RuntimeError(message) from None
+                return None, message
+            except RuntimeError as exc:
+                if "timed out" in str(exc) and wait is not None:
+                    sleep(wait)
+                    continue
+                if "no matching data" not in str(exc).casefold():
+                    raise
+                return None, str(exc)
 
     windows = split(start_date, end_date_exclusive, span)
 
@@ -9563,10 +9575,24 @@ def resolved_credentials() -> dict[str, str]:
             "tradingview_user": pick("tradingview_user", "TRADINGVIEW_USERNAME"), "tradingview_password": pick("tradingview_password", "TRADINGVIEW_PASSWORD")}
 
 
+def no_key_text(labels) -> str:
+    """What to do about a missing key, said for where the app runs: the GitHub job, Streamlit Cloud, or a computer."""
+    labels = [labels] if isinstance(labels, str) else list(labels)
+    names = " and ".join({"ENTSO-E": "ENTSOE_API_TOKEN", "GIE": "GIE_API_KEY"}.get(label, label) for label in labels)
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        where = (f"The job got no {names} from GitHub: add it under the repository's Settings > Secrets and variables > Actions, "
+                 "as a repository secret (not a variable or an environment secret) with exactly that name.")
+    elif ON_COMMUNITY_CLOUD:
+        where = f"Add {names} to this app's secrets on Streamlit Cloud."
+    else:
+        where = f"Put {KEYS_FILE_NAME} in the same folder as this app."
+    return f"No {' or '.join(labels)} key found. {where}"
+
+
 def missing_keys_text() -> str:
     keys = resolved_credentials()
     absent = [label for label, value in (("ENTSO-E", keys["entsoe"]), ("GIE", keys["gie"])) if not value]
-    return f"No {' or '.join(absent)} key found. Put {KEYS_FILE_NAME} in the same folder as this app." if absent else ""
+    return no_key_text(absent) if absent else ""
 
 
 # =============================================================================
@@ -9818,7 +9844,7 @@ def plan_update(force=True, today: Optional[date] = None) -> list[UpdateTask]:
             return fetch
         label = "ENTSO-E" if kind == "entsoe" else "GIE"
         def no_key() -> None:
-            raise RuntimeError(f"No {label} key found. Put {KEYS_FILE_NAME} in the same folder as this app.")
+            raise RuntimeError(no_key_text(label))
         return no_key
 
     def entsoe_task(kind: str, store_key: str, label: str, series_kind: str, zone: str, keep: int, first_days: int, end: date,
@@ -10633,7 +10659,7 @@ def fundamentals_tasks(force: bool, today: date, keys: dict, zones: Sequence[str
             continue
         def fetch_outages(zone=zone):
             if not keys["entsoe"]:
-                raise RuntimeError(f"No ENTSO-E key found. Put {KEYS_FILE_NAME} in the same folder as this app.")
+                raise RuntimeError(no_key_text("ENTSO-E"))
             return fetch_entsoe_outages(keys["entsoe"], zone, today - timedelta(days=10), today + timedelta(days=FUND_OUTLOOK_DAYS + 5))
         def apply_outages(outcome, zone=zone, key=key) -> str:
             frame, read = outcome
@@ -13422,6 +13448,42 @@ def run_model_validation(current_trades: pd.DataFrame, current_curves: dict[str,
             raise AssertionError(f"A refused long request should be retried in 30-day pieces, got {windows}.")
         return "Two years take three requests of up to 360 days, generation uses month-sized requests, and a refused long request is retried in 30-day pieces."
 
+    def check_entsoe_busy_retry() -> str:
+        global ENTSOE_BUSY_WAITS
+        calls = []
+        def busy(times: int, status: int = 599):
+            def fake_http(url, params=None, headers=None):
+                calls.append(status)
+                if len(calls) <= times:
+                    raise ProviderHTTPError(f"HTTP {status}", status, b"")
+                start = datetime.strptime(params["periodStart"], "%Y%m%d%H%M")
+                return (f'<Publication_MarketDocument xmlns="urn:x"><TimeSeries><Period><timeInterval><start>{start:%Y-%m-%dT%H:%MZ}</start><end>{start + timedelta(hours=1):%Y-%m-%dT%H:%MZ}</end></timeInterval>'
+                        '<resolution>PT60M</resolution><Point><position>1</position><price.amount>50</price.amount></Point></Period></TimeSeries></Publication_MarketDocument>').encode(), "text/xml"
+            return fake_http
+        saved, ENTSOE_BUSY_WAITS = ENTSOE_BUSY_WAITS, (0.0, 0.0)
+        try:
+            frame = fetch_entsoe_series("secret-token", "Day-ahead price", "France", date(2026, 1, 1), date(2026, 1, 2), _http_fn=busy(2))
+            if len(calls) != 3 or len(frame) != 1:
+                raise AssertionError(f"Two busy answers (HTTP 599) then data should take three requests and keep the data, got {len(calls)} requests.")
+            calls.clear()
+            try:
+                fetch_entsoe_series("secret-token", "Day-ahead price", "France", date(2026, 1, 1), date(2026, 1, 2), _http_fn=busy(99))
+            except RuntimeError as exc:
+                if len(calls) != 3 or "busy" not in str(exc) or "secret-token" in str(exc):
+                    raise AssertionError(f"A server that stays busy should be asked three times, then explained without the token: {len(calls)} requests, {exc}") from exc
+            else:
+                raise AssertionError("A server that stayed busy was reported as success.")
+            calls.clear()
+            try:
+                fetch_entsoe_series("secret-token", "Day-ahead price", "France", date(2026, 1, 1), date(2026, 1, 2), _http_fn=busy(99, 401))
+            except RuntimeError:
+                pass
+            if len(calls) != 1:
+                raise AssertionError(f"A rejected token must not be asked again, got {len(calls)} requests.")
+        finally:
+            ENTSOE_BUSY_WAITS = saved
+        return "A busy ENTSO-E (HTTP 599) is asked again twice before failing, its data is kept when it answers, and a rejected token is not asked again."
+
     def check_tenors_and_month_end() -> str:
         if contract_window("Q1-27") != (date(2027, 1, 1), date(2027, 4, 1)):
             raise AssertionError("Q1-27 window is wrong.")
@@ -15823,6 +15885,7 @@ def run_model_validation(current_trades: pd.DataFrame, current_curves: dict[str,
         ("Residual load refuses mixed zones", "Fundamentals analytics", check_residual_refuses_mixed_zones),
         ("ENTSO-E A03 gaps, consumption and error text", "Live data parser", check_parser_a03_consumption_and_errors),
         ("Long ENTSO-E requests are split", "Live API integration", check_long_fetch_is_chunked),
+        ("A busy ENTSO-E is asked again", "Live API integration", check_entsoe_busy_retry),
         ("Multi-zone data store", "Live API integration", check_multi_zone_store),
         ("Standard tenors and month ends", "Instrument conventions", check_tenors_and_month_end),
         ("Monthly marks from contract quotes", "Market data", check_curve_decomposition),
