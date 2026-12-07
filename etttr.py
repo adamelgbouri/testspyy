@@ -9423,6 +9423,14 @@ def init_session() -> None:
     store = desk_store()
     saved_trades = saved_ops = None
     custom, metadata, live, settings = {}, {}, {}, dict(DEFAULT_SETTINGS)
+    if store is not None and not demo_mode():
+        try:
+            # On Streamlit Cloud: the data and forecasts the scheduled GitHub job published, if newer than what the desk holds.
+            note = refresh_from_snapshot(store)
+            if note:
+                st.session_state["snapshot_note"] = note
+        except Exception as exc:
+            st.session_state.desk_store_error = f"Shared data from GitHub: {type(exc).__name__}: {exc}"
     if store is not None:
         try:
             saved_trades = store.load_table("trades")
@@ -10136,6 +10144,8 @@ def maybe_auto_update() -> None:
     st.session_state.auto_update_checked = True
     if setting_env("NO_AUTO_UPDATE") or demo_mode() or not fx_rate("auto_update"):
         return
+    if ON_COMMUNITY_CLOUD and snapshot_published_at(desk_store()) is not None:
+        return     # the GitHub job updates the shared data; the button still updates on demand, with keys in the app's secrets
     start_update(force=False)
 
 
@@ -10191,9 +10201,14 @@ def _update_panel() -> None:
     results = st.session_state.get("update_results") or []
     failed = [r for r in results if not r[1]]
     line = f"Data updated {_ago(latest)}." if latest else "No market data yet."
+    shared = snapshot_published_at(desk_store())
+    if shared is not None:
+        line += f" Shared by the GitHub update {_ago(shared)}."
     st.markdown(f'<div class="side-foot"><b>{html.escape(line)}</b></div>', unsafe_allow_html=True)
     absent = missing_keys_text()
-    if absent:
+    if absent and snapshot_url():
+        st.caption("Data comes from the scheduled GitHub update. Add the ENTSO-E and GIE keys to this app's secrets only to update from here too.")
+    elif absent:
         st.warning(absent, icon=":material/key:")
     if failed:
         with st.expander(f"{len(failed)} of {len(results)} sources failed"):
@@ -11906,7 +11921,8 @@ def demo_mode() -> bool:
                 choice = str(st.query_params.get("demo", "")).strip()
             except Exception:
                 choice = ""
-        st.session_state.demo_mode = (choice == "1") if choice in ("0", "1") else not any(resolved_credentials().values())
+        # Without keys, demo, unless the desk reads data shared from GitHub, which needs none.
+        st.session_state.demo_mode = (choice == "1") if choice in ("0", "1") else not (any(resolved_credentials().values()) or snapshot_url())
     return bool(st.session_state.demo_mode)
 
 
@@ -12206,6 +12222,321 @@ def seed_forecast_history(live: dict, blob: Optional[str] = None, save: bool = T
     if added and save:
         bump("live")
     return added
+
+
+# The desk's market data, shared through GitHub (python merit.py --update --snapshot). A scheduled GitHub job restores the last
+# snapshot into a fresh desk, updates it and publishes it again as a release file, replaced each time so the repository doesn't
+# grow. The app on Streamlit Cloud reads it when a session starts, so it opens on the day's data and forecasts without fetching or
+# computing. Only market data and the desk's records of reads, estimates and marks go in: never trades, operations, alerts,
+# settings, imported curves or keys.
+SNAPSHOT_FILE = "merit_snapshot.db.gz"
+SNAPSHOT_TAG = "merit-data"                 # the GitHub release that holds it
+SNAPSHOT_TABLES = ("live_data", "custom_curves", "curve_snapshots", "read_log", "price_estimates")
+SNAPSHOT_MARK_SOURCES = ("Free real prices", PART_REAL_MARKS)    # besides TradingView's: marks built from public prices only
+SNAPSHOT_CHECK_SECONDS = 600                # a server looks for a newer snapshot at most every ten minutes
+SNAPSHOT_MAX_BYTES = 1500 * 1024 * 1024
+SNAPSHOT_REQUIREMENTS = ("streamlit>=1.50", "pandas", "numpy", "plotly", "scipy", "scikit-learn", "lightgbm", "pyarrow", "openpyxl",
+                         "tradingview-datafeed")
+SNAPSHOT_WORKFLOW = """# Merit: market data and forecasts, updated by GitHub and shared with the app on Streamlit Cloud.
+# Written by: python {app} --setup-github
+# Keys: Settings > Secrets and variables > Actions > New repository secret: ENTSOE_API_TOKEN and GIE_API_KEY.
+name: Merit data update
+
+on:
+  schedule:
+    - cron: "37 6 * * *"     # 07:37 Paris in winter, 08:37 in summer: after the morning publications
+    - cron: "52 12 * * *"    # 13:52 Paris in winter, 14:52 in summer: after the day-ahead auction
+  workflow_dispatch:         # Actions > Merit data update > Run workflow, to update now
+
+permissions:
+  contents: write            # to publish the snapshot as a release file
+
+concurrency:
+  group: merit-data
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install
+        run: pip install -r requirements.txt
+      - name: Keep the fitted models between runs
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/merit/merit_models
+          key: merit-models-${{ github.run_id }}
+          restore-keys: merit-models-
+      - name: Restore the last snapshot, update it, write the new one
+        env:
+          MERIT_DB_PATH: ${{ runner.temp }}/merit/merit_desk.db
+          ENTSOE_API_TOKEN: ${{ secrets.ENTSOE_API_TOKEN }}
+          GIE_API_KEY: ${{ secrets.GIE_API_KEY }}
+          TZ: Europe/Paris
+        run: |
+          mkdir -p "${{ runner.temp }}/merit"
+          python {app} --update --snapshot
+      - name: Publish it for the app
+        if: ${{ !cancelled() && hashFiles('merit_snapshot.db.gz') != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view merit-data >/dev/null 2>&1 || gh release create merit-data --title "Merit data" --notes "Market data and forecasts for the Merit app, replaced at each update."
+          gh release upload merit-data merit_snapshot.db.gz --clobber
+"""
+
+
+def _github_repository() -> str:
+    """owner/name of the GitHub repository this file runs from: GitHub's job says so, and Streamlit Cloud runs a clone of it."""
+    named = os.getenv("GITHUB_REPOSITORY", "").strip()
+    if named:
+        return named
+    for folder in Path(__file__).resolve().parents:
+        config = folder / ".git" / "config"
+        if config.is_file():
+            found = re.search(r"github\.com[:/]+([\w.-]+/[\w.-]+?)(?:\.git)?/?\s*$", config.read_text(encoding="utf-8", errors="ignore"), re.M)
+            return found.group(1) if found else ""
+    return ""
+
+
+def snapshot_url() -> str:
+    """Where the shared snapshot is read: MERIT_SNAPSHOT_URL (a Streamlit secret works too), or on Streamlit Cloud and in the GitHub
+    job, the repository's release. MERIT_SNAPSHOT_URL=off turns it off. A desk on your own computer or server reads none."""
+    configured = setting_env("SNAPSHOT_URL")
+    if configured.lower() in ("off", "0", "no"):
+        return ""
+    if configured:
+        return configured
+    if ON_COMMUNITY_CLOUD or os.getenv("GITHUB_ACTIONS") == "true":
+        repo = _github_repository()
+        if repo:
+            return f"https://github.com/{repo}/releases/download/{SNAPSHOT_TAG}/{SNAPSHOT_FILE}"
+    return ""
+
+
+def export_snapshot(db_path, out_path) -> str:
+    """Write the shareable part of a desk as one gzip file: fetched market data and forecasts, TradingView curves, marks built from
+    public prices, the Market Read record and the price estimates."""
+    source, out_path = Path(db_path), Path(out_path)
+    work = Path(tempfile.mkdtemp(prefix="merit_snapshot_"))
+    try:
+        copy = work / "snapshot.db"
+        with closing(sqlite3.connect(source, timeout=30)) as live, closing(sqlite3.connect(copy)) as target:
+            live.backup(target)
+        made = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        with closing(sqlite3.connect(copy, isolation_level=None)) as conn:
+            for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall():
+                if name not in SNAPSHOT_TABLES:
+                    conn.execute(f'DROP TABLE "{name}"')
+            imported = [(product,) for product, meta in conn.execute("SELECT product, metadata FROM custom_curves").fetchall()
+                        if json.loads(meta or "{}").get("source_type") != "TradingView"]
+            conn.executemany("DELETE FROM custom_curves WHERE product=?", imported)
+            marks = list(SNAPSHOT_MARK_SOURCES)
+            conn.execute(f"DELETE FROM curve_snapshots WHERE source NOT LIKE 'TradingView%' AND source NOT IN ({','.join('?' * len(marks))})", marks)
+            conn.execute("CREATE TABLE snapshot_info (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            conn.executemany("INSERT INTO snapshot_info VALUES (?,?)", [("made_at", made), ("tables", ",".join(SNAPSHOT_TABLES))])
+            datasets = conn.execute("SELECT COUNT(*) FROM live_data").fetchone()[0]
+            conn.execute("VACUUM")
+        partial = out_path.with_name(out_path.name + ".partial")
+        with open(copy, "rb") as raw, gzip.open(partial, "wb", compresslevel=6) as packed:
+            shutil.copyfileobj(raw, packed, 1024 * 1024)
+        partial.replace(out_path)
+        return f"Snapshot of {made} UTC: {datasets} datasets, {out_path.stat().st_size / 1e6:.1f} MB, written to {out_path.name}."
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def snapshot_made_at(path) -> Optional[datetime]:
+    with closing(sqlite3.connect(f"file:{Path(path).as_posix()}?mode=ro", uri=True)) as conn:
+        row = conn.execute("SELECT value FROM snapshot_info WHERE key='made_at'").fetchone()
+    return datetime.fromisoformat(row[0]) if row else None
+
+
+def merge_snapshot(store: DeskStore, snapshot_path) -> dict:
+    """Bring a snapshot's data into a desk. A dataset or curve the desk fetched more recently itself is kept, so is its own first
+    price estimate for a day and its earlier Market Reads; trades and everything else of the desk's are never touched."""
+    def copy_rows(conn, table: str, verb: str, tail: str = "") -> int:
+        main_columns = [row[1] for row in conn.execute(f'PRAGMA main.table_info("{table}")')]
+        held = {row[1] for row in conn.execute(f'PRAGMA s.table_info("{table}")')}
+        columns = [c for c in main_columns if c in held]
+        if not columns:
+            return 0
+        before = conn.total_changes
+        conn.execute(f'{verb} INTO main."{table}" ({", ".join(chr(34) + c + chr(34) for c in columns)}) '
+                     f'SELECT {", ".join("s." + chr(34) + c + chr(34) for c in columns)} FROM s."{table}" AS s {tail}')
+        return conn.total_changes - before
+
+    today = date.today().isoformat()
+    with closing(sqlite3.connect(store.path, timeout=30, isolation_level=None)) as conn:
+        conn.execute("ATTACH DATABASE ? AS s", (str(snapshot_path),))
+        try:
+            tables = {name for (name,) in conn.execute("SELECT name FROM s.sqlite_master WHERE type='table'")}
+            counts = {}
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                if "live_data" in tables:
+                    counts["datasets"] = copy_rows(conn, "live_data", "INSERT OR REPLACE",
+                                                   "LEFT JOIN main.live_data AS m ON m.key = s.key WHERE m.key IS NULL OR s.fetched_at > m.fetched_at")
+                if "custom_curves" in tables:
+                    counts["curves"] = copy_rows(conn, "custom_curves", "INSERT OR REPLACE",
+                                                 "LEFT JOIN main.custom_curves AS m ON m.product = s.product WHERE m.product IS NULL OR s.updated_at > m.updated_at")
+                if "curve_snapshots" in tables:
+                    counts["marks"] = copy_rows(conn, "curve_snapshots", "INSERT OR REPLACE")
+                if "read_log" in tables:
+                    counts["reads"] = copy_rows(conn, "read_log", "INSERT OR IGNORE") + \
+                        copy_rows(conn, "read_log", "INSERT OR REPLACE", f"WHERE s.read_date = '{today}' AND s.source = 'Recorded'")
+                if "price_estimates" in tables:
+                    counts["estimates"] = copy_rows(conn, "price_estimates", "INSERT OR IGNORE")
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+        finally:
+            conn.execute("DETACH DATABASE s")
+    return counts
+
+
+class _SnapshotRedirect(HTTPRedirectHandler):
+    """GitHub serves release files from its download hosts. Nothing secret is sent, but only those hosts (or the address's own)
+    are followed, over HTTPS."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        old, new = urlsplit(req.full_url), urlsplit(newurl)
+        host = new.hostname or ""
+        if new.scheme != "https" or not (host == old.hostname or host == "github.com" or host.endswith(".githubusercontent.com")):
+            raise RuntimeError("The snapshot's address sent the download to another site, so it was stopped.")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def download_snapshot(url: str, folder, known: str = "") -> tuple[Optional[Path], str]:
+    """Fetch the published snapshot unless it is the one already held. Returns (the unpacked file, or None when there's nothing
+    new or none published yet, and the published file's version tag)."""
+    if urlsplit(url).scheme != "https":
+        raise RuntimeError("The snapshot is only read over HTTPS.")
+    opener = build_opener(_SnapshotRedirect, HTTPSHandler(context=_https_context()))
+    try:
+        response = opener.open(Request(url, headers={"User-Agent": "Merit-Energy-Desk/2.0"}), timeout=60)
+    except HTTPError as exc:
+        if exc.code == 404:
+            return None, ""
+        raise
+    folder = Path(folder)
+    with response:
+        tag = "|".join(response.headers.get(name, "") for name in ("ETag", "Last-Modified", "Content-Length"))
+        if known and tag == known:
+            return None, tag
+        if int(response.headers.get("Content-Length") or 0) > SNAPSHOT_MAX_BYTES:
+            raise RuntimeError("The snapshot is larger than the safety limit, so it wasn't read.")
+        folder.mkdir(parents=True, exist_ok=True)
+        packed = folder / (SNAPSHOT_FILE + ".partial")
+        copied = 0
+        with open(packed, "wb") as out:
+            while True:
+                chunk = response.read(1024 * 1024)
+                if not chunk:
+                    break
+                copied += len(chunk)
+                if copied > SNAPSHOT_MAX_BYTES:
+                    raise RuntimeError("The snapshot is larger than the safety limit, so it wasn't read.")
+                out.write(chunk)
+    unpacked, partial = folder / "merit_snapshot.db", folder / "merit_snapshot.db.partial"
+    written = 0
+    with gzip.open(packed, "rb") as source, open(partial, "wb") as out:
+        while True:
+            chunk = source.read(1024 * 1024)
+            if not chunk:
+                break
+            written += len(chunk)
+            if written > 4 * SNAPSHOT_MAX_BYTES:
+                raise RuntimeError("The snapshot unpacks to more than the safety limit, so it wasn't read.")
+            out.write(chunk)
+    partial.replace(unpacked)
+    packed.unlink(missing_ok=True)
+    return unpacked, tag
+
+
+_SNAPSHOT_STATE = _process_wide("snapshot_state", {"lock": threading.Lock(), "checked": None, "tag": ""})
+
+
+def refresh_from_snapshot(store: Optional[DeskStore], force: bool = False) -> str:
+    """Bring the shared snapshot into the desk when a newer one is published. Each server looks at most every ten minutes, and
+    sessions opened meanwhile use what the desk already holds. Returns what was brought in, or ""."""
+    url = snapshot_url()
+    if not url or store is None:
+        return ""
+    state = _SNAPSHOT_STATE
+    with state["lock"]:
+        if not force and state["checked"] is not None and monotonic() - state["checked"] < SNAPSHOT_CHECK_SECONDS:
+            return ""
+        state["checked"] = monotonic()
+        path, tag = download_snapshot(url, Path(store.path).resolve().with_name("merit_snapshot"), "" if force else state["tag"])
+        if path is None:
+            state["tag"] = tag or state["tag"]
+            return ""
+        made = snapshot_made_at(path)
+        if made is not None and made.timestamp() <= store.get_setting("snapshot_made", 0.0):
+            state["tag"] = tag
+            return ""
+        counts = merge_snapshot(store, path)
+        store.set_setting("snapshot_made", (made or datetime.now(timezone.utc)).timestamp())
+        state["tag"] = tag
+    parts = ", ".join(f"{count} {name}" for name, count in counts.items() if count)
+    return f"Shared data of {made:%d %b %H:%M} UTC brought in: {parts or 'nothing new'}." if made else f"Shared data brought in: {parts or 'nothing new'}."
+
+
+def snapshot_published_at(store: Optional[DeskStore]) -> Optional[datetime]:
+    """When the shared data the desk holds was made, if it reads one."""
+    if store is None or not snapshot_url():
+        return None
+    try:
+        stamp = store.get_setting("snapshot_made", 0.0)
+    except Exception:
+        return None
+    return datetime.fromtimestamp(stamp, timezone.utc) if stamp > 0 else None
+
+
+def run_snapshot_cycle(out_path, force=True) -> tuple[str, bool]:
+    """The GitHub job: restore the last snapshot into a fresh desk, update it, and write the new one to publish."""
+    store = DeskStore(default_db_path())
+    lines = []
+    if snapshot_url():
+        try:
+            note = refresh_from_snapshot(store, force=True)
+            lines.append(note or "No snapshot published yet: this first run fetches the whole history, so it takes longer.")
+        except Exception as exc:
+            lines.append(f"Couldn't read the last snapshot ({type(exc).__name__}: {exc}), so the update starts from scratch.")
+    report = run_update_cli(force)
+    lines.append(report)
+    lines.append(export_snapshot(store.path, out_path))
+    return "\n".join(lines), "  failed:" in report
+
+
+def setup_github(folder, app_name: str) -> str:
+    """Write what GitHub and Streamlit Cloud need beside the app: the scheduled job, and the packages it uses added to
+    requirements.txt (lines already there are kept, since other apps in the repository may need them)."""
+    folder = Path(folder)
+    workflow = folder / ".github" / "workflows" / "merit-update.yml"
+    workflow.parent.mkdir(parents=True, exist_ok=True)
+    workflow.write_text(SNAPSHOT_WORKFLOW.replace("{app}", app_name), encoding="utf-8", newline="\n")
+    requirements = folder / "requirements.txt"
+    lines = requirements.read_text(encoding="utf-8").splitlines() if requirements.is_file() else []
+
+    def package(line: str) -> str:
+        found = re.match(r"\s*([A-Za-z0-9_.-]+)", line.split("#", 1)[0])
+        return found.group(1).lower().replace("_", "-") if found else ""
+
+    held = {package(line) for line in lines}
+    added = [need for need in SNAPSHOT_REQUIREMENTS if package(need) not in held]
+    if added:
+        requirements.write_text("\n".join(lines + added).strip() + "\n", encoding="utf-8", newline="\n")
+    return (f"Wrote {workflow.relative_to(folder).as_posix()} (runs {app_name}). "
+            + (f"Added to requirements.txt: {', '.join(added)}." if added else "requirements.txt already lists every package."))
 
 
 def builtin_history_text() -> str:
@@ -14071,6 +14402,63 @@ def run_model_validation(current_trades: pd.DataFrame, current_curves: dict[str,
         return ("The seed holds the price forecasts alone, fills a new desk's missing days, keeps the days a desk made itself, and adds nothing when all are "
                 "held; while one forecast runs on the server no other starts.")
 
+    def check_shared_snapshot() -> str:
+        """The snapshot published through GitHub carries market data only (no trades, settings, alerts or imported curves), and
+        merging it never overwrites what a desk fetched more recently or its own first estimates; the GitHub set-up keeps the
+        packages other apps in the repository list."""
+        days = pd.date_range("2026-11-01", periods=5)
+        curve = make_sample_curve("TTF Natural Gas", date(2026, 11, 4), 6)
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            source = DeskStore(folder / "job.db")
+            source.save_table("trades", build_sample_trades(date(2026, 11, 4)))
+            source.set_setting("eur_per_usd", 0.5)
+            source.save_alerts(pd.DataFrame({"metric": ["TTF"], "condition": ["above"], "level": [40.0]}))
+            source.save_live_item("entsoe_price|France", {"label": "Prices", "data": pd.DataFrame({"timestamp": days, "value": 1.0}),
+                                                          "metadata": {}, "fetched_at": "2026-12-01T06:00:00+00:00"})
+            source.save_live_item("gie_storage|EU", {"label": "Storage", "data": pd.DataFrame({"date": days, "value": 2.0}),
+                                                     "metadata": {}, "fetched_at": "2026-12-01T06:00:00+00:00"})
+            source.save_custom_curve("TTF Natural Gas", curve, {"source_type": "TradingView", "source_label": "TradingView, TTF, delayed"})
+            source.save_custom_curve("NBP Natural Gas", curve, {"source_type": "Curve folder", "source_label": "My broker sheet"})
+            source.save_snapshot(date(2026, 11, 4), curve, "TradingView, TTF, delayed")
+            source.save_snapshot(date(2026, 11, 3), curve, "Free real prices")
+            source.save_snapshot(date(2026, 11, 2), curve, "My broker sheet")
+            source.save_price_estimates([("2026-12-02", "France", 80.0, 70.0, 90.0, "2026-12-01", "Weather")])
+            note = export_snapshot(folder / "job.db", folder / SNAPSHOT_FILE)
+            unpacked = folder / "snapshot.db"
+            with gzip.open(folder / SNAPSHOT_FILE, "rb") as packed, open(unpacked, "wb") as out:
+                shutil.copyfileobj(packed, out)
+            with closing(sqlite3.connect(unpacked)) as conn:
+                tables = {name for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                curves = {name for (name,) in conn.execute("SELECT product FROM custom_curves")}
+                sources = {name for (name,) in conn.execute("SELECT DISTINCT source FROM curve_snapshots")}
+            if tables != set(SNAPSHOT_TABLES) | {"snapshot_info"} or curves != {"TTF Natural Gas"} or "My broker sheet" in sources:
+                raise AssertionError(f"The snapshot must hold market data only: tables {sorted(tables)}, curves {sorted(curves)}, marks {sorted(sources)}.")
+            desk = DeskStore(folder / "app.db")
+            desk.save_live_item("gie_storage|EU", {"label": "Storage", "data": pd.DataFrame({"date": days, "value": 3.0}),
+                                                   "metadata": {}, "fetched_at": "2026-12-01T09:00:00+00:00"})    # fetched later by the app itself
+            desk.save_price_estimates([("2026-12-02", "France", 60.0, 50.0, 70.0, "2026-12-01", "Weather")])
+            desk.save_table("trades", build_sample_trades(date(2026, 11, 4)).head(2))
+            counts = merge_snapshot(desk, unpacked)
+            again = merge_snapshot(desk, unpacked)
+            live = desk.load_live_items()
+            estimate = desk.load_price_estimates("France")["estimate"].tolist()
+            kept = len(desk.load_table("trades")) == 2 and desk.get_setting("eur_per_usd", 0.92) == 0.92 and desk.load_alerts().empty
+            made = snapshot_made_at(unpacked)
+            if (set(live) != {"entsoe_price|France", "gie_storage|EU"} or float(live["gie_storage|EU"]["data"]["value"].iloc[0]) != 3.0
+                    or estimate != [60.0] or not kept or counts.get("datasets") != 1 or again.get("datasets") or made is None):
+                raise AssertionError(f"Merging must add what the desk lacks and keep its newer data, its estimate and its trades: {counts}, {again}.")
+            repo = folder / "repo"
+            repo.mkdir()
+            (repo / "requirements.txt").write_text("numpy>=1.24.0" + chr(10) + "yfinance>=0.2.40  # another app" + chr(10) + "scikit_learn" + chr(10), encoding="utf-8")
+            setup_github(repo, "etttr.py")
+            needs = (repo / "requirements.txt").read_text(encoding="utf-8")
+            job = (repo / ".github" / "workflows" / "merit-update.yml").read_text(encoding="utf-8")
+            if "yfinance" not in needs or needs.count("numpy") != 1 or "scikit-learn" in needs or "lightgbm" not in needs \
+                    or "python etttr.py --update --snapshot" not in job or "secrets.ENTSOE_API_TOKEN" not in job:
+                raise AssertionError("The GitHub set-up must keep the repository's packages, add the missing ones once, and run the named app.")
+        return f"{note.split(':')[0]} holds market data only; merged twice, it filled the desk's gaps once and kept its newer data, estimate and trades."
+
     def check_scorecard_before_periods() -> str:
         """A new desk forecasts the warm-up year first: its scorecard must be empty with its columns, not a frame the page can't
         read (a KeyError on 'DM p' on a fresh Streamlit Cloud deployment, 1 Dec 2026), and fill in once a period holds a week."""
@@ -15475,6 +15863,7 @@ def run_model_validation(current_trades: pd.DataFrame, current_curves: dict[str,
         ("Ranges adapt when misses grow, never to later prices", "Price forecast", check_adaptive_ranges),
         ("Scorecard on a new desk, before any period is ready", "Price forecast", check_scorecard_before_periods),
         ("Past forecasts built into the file; one forecast at a time", "Price forecast", check_forecast_seed),
+        ("Data shared through GitHub: market data only, newer data kept", "Live API integration", check_shared_snapshot),
         ("Weather across a zone in one request", "Live API integration", check_zone_weather_fetch),
         ("P&L drivers add up", "Daily P&L", check_pnl_drivers),
         ("Crisis replay by hand", "Risk", check_crisis_replay),
@@ -17191,6 +17580,21 @@ def gbm_history(zone: str) -> tuple[dict, pd.DataFrame, pd.DataFrame, bool]:
     return held, joined("tradingview_gas_front", "close", "ttf"), joined("eex_eua_auctions", "price", "eua"), bool(old)
 
 
+def _epf_input_signature(live: dict, keys: Sequence[str]) -> str:
+    """A short fingerprint of the forecast's inputs: each one's length and its latest values, which a new day or a revised weather
+    forecast changes. Built from the values alone, so the same data gives the same fingerprint on any server."""
+    parts = []
+    for key in keys:
+        item = dict.get(live, key)
+        frame = item.get("data") if isinstance(item, dict) else None
+        if not isinstance(frame, pd.DataFrame) or frame.empty:
+            parts.append(f"{key}:-")
+            continue
+        numbers = frame.select_dtypes("number").tail(200).to_numpy(float)
+        parts.append(f"{key}:{len(frame)}:{float(np.nansum(numbers)) if numbers.size else 0.0:.6g}")
+    return hashlib.blake2b("|".join(parts).encode("utf-8"), digest_size=8).hexdigest()
+
+
 def epf_tasks() -> list[UpdateTask]:
     """Forecast, in the background, each day not forecast yet, a quarter at a time so each part is kept as it ends, then fit
     LightGBM's ranges for the weeks that changed. Days after the last published price are made again when an input changes."""
@@ -17199,9 +17603,11 @@ def epf_tasks() -> list[UpdateTask]:
         prices, inputs = epf_data(zone)
         if prices.dropna().shape[0] < 400:
             continue
-        seen = tuple(live.versions.get(k) for k in (f"entsoe_price|{zone}", f"entsoe_load_forecast|{zone}", "epf_weather", "tradingview_gas_front", "eex_eua_auctions"))
-        fresh = st.session_state.setdefault("epf_seen", {}).get(zone) != seen
-        st.session_state["epf_seen"][zone] = seen
+        # Whether an input changed since the kept forecast was made: a fingerprint of the inputs, kept with the forecast. It used to be
+        # this session's version counters, so every new session (and every Streamlit Cloud visitor) remade the next day, refitting
+        # the cross-year model, even with nothing new; the fingerprint holds across sessions, servers and the shared snapshot.
+        signature = _epf_input_signature(live, (f"entsoe_price|{zone}", f"entsoe_load_forecast|{zone}", "epf_weather", "tradingview_gas_front", "eex_eua_auctions"))
+        fresh = _live_item_meta(_epf_key("points", zone)).get("inputs") != signature
         held, held_ranges, last = _held_frame(_epf_key("points", zone)), _held_frame(_epf_key("ranges", zone)), prices.dropna().index[-1]
         done, ranged = (set(pd.to_datetime(f["day"])) if f is not None else set() for f in (held, held_ranges))
         first_day = max(EPF_FIRST_DAY, prices.index[0] + pd.Timedelta(days=60), last - pd.Timedelta(days=EPF_CLOUD_DAYS) if ON_COMMUNITY_CLOUD else EPF_FIRST_DAY)
@@ -17213,7 +17619,7 @@ def epf_tasks() -> list[UpdateTask]:
                 frame["level"] = walk_forward(lambda p, x, d: level_forecast(p, x, d, zone), prices, inputs, part)[0] if zone in EPF_LEVEL_WEIGHT else np.nan
                 made.append(frame.rename_axis("day").reset_index())
                 return made[-1]
-            keep = lambda frame, zone=zone: f"{len(store_observations(_epf_key('points', zone), f'Price forecasts made by the app, {zone}', frame, {'zone': zone}, ('day',), 'day')):,} days held"
+            keep = lambda frame, zone=zone, signature=signature: f"{len(store_observations(_epf_key('points', zone), f'Price forecasts made by the app, {zone}', frame, {'zone': zone, 'inputs': signature}, ('day',), 'day')):,} days held"
             tasks.append(UpdateTask(f"Price forecast, {zone}, {part[0]:%d %b %Y} to {part[-1]:%d %b %Y}", run, keep, lane=_forecast_lane(zone)))
         # The cross-year model, for the same days. All made again once the ten-year history arrives.
         history, gas, carbon, archived = gbm_history(zone)
@@ -19810,6 +20216,45 @@ def main() -> None:
     render_next_step(page)
 
 
+def run_update_cli(force=True) -> str:
+    """Update market data and the price forecast without a browser, for a scheduled job on a server (python merit.py --update):
+    the same update as the button, then the forecast it calls for, the day's marks, the price estimate and the Market Read.
+    Pages opened afterwards show fresh data at once. Keys come from the environment or the keys file, as in the app."""
+    global valuation_date, curves
+    started = perf_counter()
+    st.session_state["demo_mode"] = False
+    init_session()
+    live_items()
+    valuation_date = date.today()
+    curves = build_curves()
+
+    def run(**kwargs) -> list:
+        if not start_update(**kwargs):
+            return []
+        while st.session_state.get("update_job"):
+            sleep(1.0)
+            collect_update()
+        return list(st.session_state.get("update_results") or [])
+
+    results = run(force=force)
+    for _ in range(3):                          # whatever forecast the update left to do (it starts within the update when it can)
+        left = epf_tasks()
+        if not left:
+            break
+        results += run(tasks=left)
+    curves = build_curves()
+    for step in (ensure_daily_snapshot, record_price_estimates, record_market_reads):
+        try:
+            step()
+        except Exception as exc:
+            results.append((step.__name__, False, f"{type(exc).__name__}: {exc}"))
+    failed = [r for r in results if not r[1]]
+    skipped = st.session_state.get("update_skipped", [])
+    lines = [f"Update finished in {perf_counter() - started:.0f} s: {len(results) - len(failed)} of {len(results)} sources and forecasts ok, {len(skipped)} skipped (nothing new)."]
+    lines += [f"  failed: {name}: {detail}" for name, _, detail in failed]
+    return "\n".join(lines)
+
+
 def test_model_validation_suite() -> None:
     """Lets `pytest merit.py` run the whole check suite without opening the app."""
     day = date.today()
@@ -19824,6 +20269,23 @@ if __name__ == "__main__":
         # Developer step: fetch the Fundamentals Outlook's history from the free sources and build it into this file.
         print("Fetching about 600 days of output, weather, gas use and holidays. Energy-Charts allows two requests a minute, so this takes about ten minutes.")
         print(write_builtin_history(Path(__file__).resolve()))
+    elif "--update" in sys.argv and "--snapshot" in sys.argv:
+        # The scheduled GitHub job: restore the last shared snapshot, update it, and write the new one for the job to publish.
+        report, failed = run_snapshot_cycle(Path.cwd() / SNAPSHOT_FILE, "all" if "--all" in sys.argv else True)
+        print(report)
+        sys.exit(1 if failed else 0)
+    elif "--update" in sys.argv:
+        # Scheduled job on a server: python merit.py --update (fetch only what's new) or --update --all (ask every source again).
+        report = run_update_cli("all" if "--all" in sys.argv else True)
+        print(report)
+        sys.exit(1 if "  failed:" in report else 0)
+    elif "--snapshot" in sys.argv:
+        # Write this desk's shareable data (no trades, settings or keys) without updating: python merit.py --snapshot
+        print(export_snapshot(default_db_path(), Path.cwd() / SNAPSHOT_FILE))
+    elif "--setup-github" in sys.argv:
+        # Write the GitHub job and complete requirements.txt in the current folder: python merit.py --setup-github [--name app.py]
+        name = sys.argv[sys.argv.index("--name") + 1] if "--name" in sys.argv[:-1] else Path(__file__).name
+        print(setup_github(Path.cwd(), name))
     elif "--export-seed" in sys.argv:
         # Developer step: build the desk's past price forecasts into this file, so a new desk (Streamlit Cloud's) needn't recompute them.
         print(export_seed(default_db_path(), Path(__file__).resolve()))
