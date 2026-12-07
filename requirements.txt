@@ -15,3 +15,4 @@ tradingview-datafeed>=2.1.1
 
 # TradingView (optional — required only for TV-sourced contracts)
 # pip install tradingview-datafeed
+lightgbm
