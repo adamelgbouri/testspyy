@@ -12683,7 +12683,8 @@ def snapshot_published_at(store: Optional[DeskStore]) -> Optional[datetime]:
 
 
 def run_snapshot_cycle(out_path, force=True) -> tuple[str, bool]:
-    """The GitHub job: restore the last snapshot into a fresh desk, update it, and write the new one to publish."""
+    """The GitHub job: restore the last snapshot into a fresh desk, update it, and write the new one to publish. Also says whether the
+    run should count as failed: for what needs someone's attention (serious_failures), not for a provider that was slow today."""
     store = DeskStore(default_db_path())
     lines = []
     if snapshot_url():
@@ -12691,11 +12692,11 @@ def run_snapshot_cycle(out_path, force=True) -> tuple[str, bool]:
             note = refresh_from_snapshot(store, force=True)
             lines.append(note or "No snapshot published yet: this first run fetches the whole history, so it takes longer.")
         except Exception as exc:
-            lines.append(f"Couldn't read the last snapshot ({type(exc).__name__}: {exc}), so the update starts from scratch.")
+            lines.append(f"  serious: Couldn't read the last snapshot ({type(exc).__name__}: {exc}), so the update started from scratch.")
     report = run_update_cli(force)
     lines.append(report)
     lines.append(export_snapshot(store.path, out_path))
-    return "\n".join(lines), "  failed:" in report
+    return "\n".join(lines), any(line.startswith("  serious: ") for text in lines for line in text.splitlines())
 
 
 def setup_github(folder, app_name: str) -> str:
@@ -14847,6 +14848,40 @@ def run_model_validation(current_trades: pd.DataFrame, current_curves: dict[str,
             raise AssertionError(f"GitHub's run page should warn of both sources, and only there: {quiet}, {shown}")
         return "An endless answer is left at the time limit, a silent server is asked twice, and past weather is fetched only for the days missing, a country left behind first."
 
+    def check_run_outcome() -> str:
+        """A GitHub run counts as failed for what needs attention, not for a provider that was slow."""
+        fine = [(f"Source {i}", True, "ok") for i in range(25)]
+        slow = [(f"Wind and solar forecast, {zone}", False, "The data provider timed out. Try a shorter date range. (150.0 s)") for zone in UPDATE_DEFAULT_ZONES]
+        cases = {"two slow sources": (serious_failures(fine + slow, []), 0),
+                 "one of two providers down for a short list": (serious_failures([("A", False, "x"), ("B", True, "ok")], []), 0),
+                 "no key": (serious_failures(fine + [("Day-ahead price, France", False, no_key_text("ENTSO-E"))], []), 1),
+                 "rejected token": (serious_failures(fine + [("Day-ahead price, France", False, _entsoe_error_message(ProviderHTTPError("HTTP 401", 401)))], []), 1),
+                 "rejected GIE key": (serious_failures(fine + [("EU gas storage", False, "GIE rejected the API key or dataset access. Check the key.")], []), 1),
+                 "forecast failed": (serious_failures(fine + [("Price ranges, France", False, "ValueError")], []), 1),
+                 "a whole provider down": (serious_failures(fine[:14] + slow * 6, []), 1),
+                 "overdue": (serious_failures(fine, ["entsoe_price|France"]), 1)}
+        wrong = {name: got for name, (got, wanted) in cases.items() if len(got) != wanted}
+        if wrong:
+            raise AssertionError(f"What makes a run fail: {wrong}")
+        now, zone = datetime(2026, 12, 23, 19, 30, tzinfo=timezone.utc), ZoneInfo(PUBLICATION_ZONE)
+        overdue = lambda fetched, at=now: overdue_data(lambda key: fetched, at)
+        if overdue(datetime(2026, 12, 23, 7, 0, tzinfo=zone)) or not {"entsoe_price|France", "tradingview_curves"} <= set(overdue(datetime(2026, 12, 21, 9, 0, tzinfo=zone))):
+            raise AssertionError("A dataset is overdue only once it has missed a publication for more than a day and a half.")
+        friday, sunday = datetime(2026, 12, 18, 21, 0, tzinfo=zone), datetime(2026, 12, 20, 21, 0, tzinfo=zone)
+        if "tradingview_curves" in overdue(friday, sunday) or "tradingview_curves" in overdue(datetime(2026, 12, 22, 19, 0, tzinfo=zone), datetime(2026, 12, 23, 22, 0, tzinfo=zone)):
+            raise AssertionError("Futures curves aren't overdue over a weekend, nor on the day after they were fetched.")
+        before = os.environ.get("GITHUB_ACTIONS")
+        try:
+            os.environ["GITHUB_ACTIONS"] = "true"
+            shown = github_notices("Update finished\n  failed: A: x\n  serious: The GIE key is missing")
+        finally:
+            os.environ.pop("GITHUB_ACTIONS", None)
+            if before is not None:
+                os.environ["GITHUB_ACTIONS"] = before
+        if [line.split(" ")[0] for line in shown] != ["::error", "::warning"]:
+            raise AssertionError(f"What fails the run should show as an error, the rest as warnings: {shown}")
+        return "Slow sources leave a run green with warnings; a missing or rejected key, a failed forecast, many failures or overdue data make it red."
+
     def check_scorecard_before_periods() -> str:
         """A new desk forecasts the warm-up year first: its scorecard must be empty with its columns, not a frame the page can't
         read (a KeyError on 'DM p' on a fresh Streamlit Cloud deployment, 1 Dec 2026), and fill in once a period holds a week."""
@@ -16256,6 +16291,7 @@ def run_model_validation(current_trades: pd.DataFrame, current_curves: dict[str,
         ("Data shared through GitHub: market data only, newer data kept", "Live API integration", check_shared_snapshot),
         ("Streamlit Cloud catches up when GitHub is late", "Live API integration", check_catch_up_rule),
         ("Slow sources are left, partial ones flagged", "Live API integration", check_slow_and_partial_sources),
+        ("A GitHub run fails only for what needs attention", "Live API integration", check_run_outcome),
         ("Weather across a zone in one request", "Live API integration", check_zone_weather_fetch),
         ("P&L drivers add up", "Daily P&L", check_pnl_drivers),
         ("Crisis replay by hand", "Risk", check_crisis_replay),
@@ -20649,6 +20685,35 @@ def main() -> None:
     render_next_step(page)
 
 
+OVERDUE_HOURS = 36.0            # a main dataset that missed its publication for this long isn't a provider's bad hour any more
+OWN_WORK = ("Price forecast, ", "Cross-year model, ", "Price ranges, ", "ensure_daily_snapshot", "record_price_estimates", "record_market_reads")
+
+
+def overdue_data(fetched: Callable[[str], Optional[datetime]] = _fetched_at, now: Optional[datetime] = None) -> list[str]:
+    """The main datasets that have missed a publication, or for the futures curves a trading session, for more than OVERDUE_HOURS."""
+    then = (now or datetime.now(timezone.utc)) - timedelta(hours=OVERDUE_HOURS)
+    curves = fetched("tradingview_curves")
+    return missed_publications(fetched, then) + (["tradingview_curves"] if curves is None or (curves < then and traded_since(curves, then)) else [])
+
+
+def serious_failures(results: Sequence[tuple], overdue: Sequence[str]) -> list[str]:
+    """What in an update needs someone's attention. A source that was slow or down is asked again at the next update, so on its own it
+    is only a warning: a run marked failed for each of those would soon be ignored, with the ones that matter."""
+    failed = [(name, str(detail)) for name, good, detail in results if not good]
+    found = []
+    keys = sorted({"ENTSO-E" if "ENTSO-E" in detail else "GIE" for _, detail in failed if re.search(r"key found\.|rejected the (token|API key)", detail)})
+    if keys:
+        found.append(f"The {' and '.join(keys)} key is missing or was rejected, so nothing new comes from there until it is replaced.")
+    own = [name.rstrip(", ") for name, _ in failed if name.startswith(OWN_WORK)]
+    if own:
+        found.append(f"Merit's own calculations failed: {'; '.join(own)}.")
+    if len(failed) > max(3, len(results) / 4):
+        found.append(f"{len(failed)} of {len(results)} sources failed, too many for one provider's bad hour.")
+    if overdue:
+        found.append(f"Not renewed for more than {OVERDUE_HOURS:.0f} hours after a publication: {', '.join(overdue)}.")
+    return found
+
+
 def run_update_cli(force=True) -> str:
     """Update market data and the price forecast without a browser, for a scheduled job on a server (python merit.py --update):
     the same update as the button, then the forecast it calls for, the day's marks, the price estimate and the Market Read.
@@ -20686,14 +20751,19 @@ def run_update_cli(force=True) -> str:
     lines = [f"Update finished in {perf_counter() - started:.0f} s: {len(results) - len(failed)} of {len(results)} sources and forecasts ok, {len(skipped)} skipped (nothing new)."]
     lines += [f"  failed: {name}: {detail}" for name, _, detail in failed]
     lines += [f"  partly: {name}: {detail}" for name, _, detail in filter(came_partly, results)]
+    named = lambda key: (dict.get(live_items(), key) or {}).get("label") or key
+    lines += [f"  serious: {reason}" for reason in serious_failures(results, [named(key) for key in overdue_data()])]
     return "\n".join(lines)
 
 
 def github_notices(report: str) -> list[str]:
-    """On GitHub, the sources that failed or came in only in part as warnings on the run's own page, so a run that succeeds doesn't hide them."""
+    """On GitHub, the sources that failed or came in only in part as warnings on the run's own page, so a run that succeeds doesn't hide
+    them, and what makes the run count as failed as errors."""
     if not os.getenv("GITHUB_ACTIONS"):
         return []
-    return [f"::warning title=Merit data update::{line.strip().replace('%', '%25')}" for line in report.splitlines() if line.startswith(("  failed: ", "  partly: "))]
+    levels = {"  serious: ": "error", "  failed: ": "warning", "  partly: ": "warning"}
+    return [f"::{level} title=Merit data update::{line.strip().removeprefix('serious: ').replace('%', '%25')}"
+            for start, level in levels.items() for line in report.splitlines() if line.startswith(start)]
 
 
 def test_model_validation_suite() -> None:
