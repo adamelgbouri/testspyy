@@ -8314,9 +8314,36 @@ def _zip_member_limited(archive, name: str, limit: int = MAX_UNPACKED_BYTES) -> 
     return archive.read(name)
 
 
+REQUEST_LIMIT_SECONDS = 150.0    # for a whole request, its retry included
+
+
+class SlowAnswerError(RuntimeError):
+    """The provider was still answering when the request's time was up."""
+
+
+def _answer_within(seconds: float, ask: Callable[[], object]) -> object:
+    """What ask() returns, or SlowAnswerError once seconds have passed. A socket's timeout only counts silence: a server sending a
+    few bytes now and then keeps a request open for as long as it likes. The request left behind ends by itself in its own
+    thread, which doesn't keep the app alive."""
+    outcome: dict = {}
+    def run() -> None:
+        try:
+            outcome["answer"] = ask()
+        except BaseException as exc:
+            outcome["error"] = exc
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    worker.join(seconds)
+    if "error" in outcome:
+        raise outcome["error"]
+    if "answer" not in outcome:
+        raise SlowAnswerError(f"The provider hadn't finished answering after {REQUEST_LIMIT_SECONDS:.0f} seconds, so the request was stopped. The data already held is kept.")
+    return outcome["answer"]
+
+
 def _http_get_bytes(url: str, params: Optional[dict] = None, headers: Optional[dict] = None,
                     timeout: int = HTTP_TIMEOUT_SECONDS) -> tuple[bytes, str]:
-    """HTTPS GET with one retry. Errors never echo the address, query tokens or headers."""
+    """HTTPS GET with one retry, within REQUEST_LIMIT_SECONDS. Errors never echo the address, query tokens or headers."""
     final_url = _build_url(url, params)
     target = urlsplit(final_url)
     if target.scheme != "https" or not target.hostname:
@@ -8325,16 +8352,23 @@ def _http_get_bytes(url: str, params: Optional[dict] = None, headers: Optional[d
     if headers:
         req_headers.update({str(k): str(v) for k, v in headers.items() if v is not None})
     request = Request(final_url, headers=req_headers, method="GET")
+
+    def ask() -> tuple[bytes, str]:
+        with _open_url(request, timeout) as response:
+            content_type = response.headers.get("Content-Type", "")
+            encoding = response.headers.get("Content-Encoding", "")
+            body = response.read(MAX_API_RESPONSE_BYTES + 1)
+            if len(body) > MAX_API_RESPONSE_BYTES:
+                raise RuntimeError("API response exceeded the 20 MB safety limit. Narrow the requested dates or filters.")
+            return (_gunzip_limited(body) if encoding == "gzip" else body), content_type
+
+    left = REQUEST_LIMIT_SECONDS
     for attempt in (1, 2):
+        began = monotonic()
         try:
-            with _open_url(request, timeout) as response:
-                content_type = response.headers.get("Content-Type", "")
-                encoding = response.headers.get("Content-Encoding", "")
-                body = response.read(MAX_API_RESPONSE_BYTES + 1)
-                if len(body) > MAX_API_RESPONSE_BYTES:
-                    raise RuntimeError("API response exceeded the 20 MB safety limit. Narrow the requested dates or filters.")
-                return (_gunzip_limited(body) if encoding == "gzip" else body), content_type
+            return _answer_within(left, ask)
         except HTTPError as exc:
+            left -= monotonic() - began
             # Busy or briefly failing servers often recover, so these get one more try. Open-Meteo limits requests per minute,
             # hour and day: a retry within the minute fails too, and waiting the minute out would hold up the whole update, so
             # it isn't retried. Its answer says which limit was reached, and the message says when to try again.
@@ -8354,6 +8388,7 @@ def _http_get_bytes(url: str, params: Optional[dict] = None, headers: Optional[d
                 detail = b""
             raise ProviderHTTPError(f"API returned HTTP {exc.code}. Check access rights, credentials, dates and query parameters.", exc.code, detail) from None
         except URLError as exc:
+            left -= monotonic() - began
             if attempt == 1:
                 sleep(RETRY_WAIT_SECONDS)
                 continue
@@ -8362,6 +8397,7 @@ def _http_get_bytes(url: str, params: Optional[dict] = None, headers: Optional[d
                 raise RuntimeError("The provider's security certificate couldn't be verified, so nothing was sent or accepted.") from None
             raise RuntimeError(f"Could not reach the data provider ({type(reason).__name__}). Check your internet connection and provider availability.") from None
         except (TimeoutError, socket.timeout):
+            left -= monotonic() - began
             if attempt == 1:
                 sleep(RETRY_WAIT_SECONDS)
                 continue
@@ -10174,6 +10210,11 @@ def _chain_forecast(job: dict) -> None:
         claim_forecast(job["futures"][-1:])
 
 
+def came_partly(result: tuple) -> bool:
+    """Whether a source's update brought some of its data but not all: one zone of two, say. Its report then ends with ". Failed: ..."."""
+    return bool(result[1]) and ". Failed: " in str(result[2])
+
+
 def _timed_fetch(fetch: Callable[[], object]) -> tuple:
     """Run one fetch and measure it, so the update report says how long each source took."""
     started = perf_counter()
@@ -10206,7 +10247,7 @@ def collect_update() -> bool:
             took = f" ({seconds:.1f} s)"
             if not fetched:
                 raise outcome
-            job["results"][index] = (task.name, True, task.apply(outcome) + took)
+            job["results"][index] = (task.name, True, scrub_secrets(task.apply(outcome), secrets) + took)
         except Exception as exc:
             job["results"][index] = (task.name, False, scrub_secrets(str(exc).split(" Check your internet")[0], secrets) + took)
     _chain_forecast(job)
@@ -10322,9 +10363,11 @@ def _update_panel() -> None:
         st.caption("Data comes from the scheduled GitHub update. With the ENTSO-E and GIE keys in this app's secrets, it also catches up by itself when you open it and GitHub is late.")
     elif absent:
         st.warning(absent, icon=":material/key:")
-    if failed:
-        with st.expander(f"{len(failed)} of {len(results)} sources failed"):
-            for name, _, detail in failed:
+    partly = [r for r in results if came_partly(r)]
+    if failed or partly:
+        with st.expander(f"{len(failed)} of {len(results)} sources failed" + (f", {len(partly)} came in only in part" if partly else "") if failed
+                         else f"{len(partly)} of {len(results)} sources came in only in part"):
+            for name, _, detail in failed + partly:
                 st.caption(f"{name}: {detail}")
     bad_files = [r for r in st.session_state.get("curve_import_results", []) if r["status"] != "Imported"]
     if bad_files:
@@ -10341,7 +10384,7 @@ def update_report() -> str:
     lines = [(f"Merit update report, {finished:%Y-%m-%d %H:%M} UTC" + (f", whole update {took:.0f} s" if took else "")) if finished else "Merit update report (no update has run in this session)",
              f"Python {platform.python_version()}, pandas {pd.__version__}, Streamlit {st.__version__}, TradingView library {'installed' if tradingview_available() else 'not installed'}",
              f"Keys present: {', '.join(name for name, value in resolved_credentials().items() if value) or 'none'}", "", "Sources"]
-    lines += [f"  {'OK    ' if good else 'FAILED'} {name}: {detail}" for name, good, detail in results] or ["  none"]
+    lines += [f"  {'PARTLY' if came_partly((name, good, detail)) else 'OK    ' if good else 'FAILED'} {name}: {detail}" for name, good, detail in results] or ["  none"]
     skipped = st.session_state.get("update_skipped") or []
     if skipped:
         lines += ["", "Skipped, nothing new could have been published"] + [f"  {name}: {why}" for name, why in skipped]
@@ -10595,6 +10638,21 @@ def winter_outlook() -> dict:
                                                _live_dataset_frame("weather_daily"), valuation_date))
 
 
+FUND_WEATHER_GAP_DAYS = 4      # asked every three days, up to the day before: a zone further back than this missed an update
+
+
+def weather_reach(held: Optional[pd.DataFrame], zone: str) -> Optional[date]:
+    """The last day of past weather held for a zone."""
+    days = pd.to_datetime(held.loc[held["zone"].eq(zone), "date"]) if held is not None and {"zone", "date"} <= set(held.columns) else pd.Series(dtype="datetime64[ns]")
+    return days.max().date() if len(days) else None
+
+
+def weather_behind(held: Optional[pd.DataFrame], zones: Sequence[str], today: date) -> list[str]:
+    """The zones whose past weather stops too early, because the source failed for them while it answered for another."""
+    reach = {zone: weather_reach(held, zone) for zone in zones}
+    return [zone for zone in zones if reach[zone] is None or (today - reach[zone]).days > FUND_WEATHER_GAP_DAYS]
+
+
 def fundamentals_tasks(force: bool, today: date, keys: dict, zones: Sequence[str]) -> list[UpdateTask]:
     """What the fundamentals outlook needs beyond the price forecast's data: a year of daily output,
     weather as the forecast models saw it, 16 days ahead, ECMWF's scenarios and German gas use."""
@@ -10632,14 +10690,20 @@ def fundamentals_tasks(force: bool, today: date, keys: dict, zones: Sequence[str
     held_item = st.session_state.get("live_data", {}).get("fund_weather_history") or {}
     held_versions = fund_weather_versions(held_item.get("metadata")) if held_item else {}
     old_points = [zone for zone in zones if held_item and held_versions.get(zone) != FUND_WEATHER_VERSIONS.get(zone)]
-    if zones and (_needs_update("fund_weather_history", "power_weather", False) or old_points):
+    history_due = _needs_update("fund_weather_history", "power_weather", False)
+    behind_zones = weather_behind(_held_frame("fund_weather_history"), zones, today)
+    if zones and (history_due or old_points or behind_zones):
         # Weather kept under an older set of points would mix two definitions of wind and sun, so that zone's is fetched again.
-        held = _held_frame("fund_weather_history")
+        # A zone that failed last time is asked for at each update until it answers, on its own if the others aren't due.
+        # The name is this block's own: the functions below run once everything is planned, and as "held", which the gas use below
+        # takes over, they found no weather and fetched two years of it again each time, 40 to 80 minutes on GitHub in December 2026.
+        held_history = _held_frame("fund_weather_history")
         end = today - timedelta(days=1)
+        asked = [zone for zone in zones if history_due or zone in old_points or zone in behind_zones]
         def fetch_weather_history() -> tuple[pd.DataFrame, list[str], list[str]]:
             frames, failures, fetched = [], [], []
-            for zone in zones:
-                part = held.loc[held["zone"].eq(zone)] if held is not None and "zone" in held.columns and zone not in old_points else None
+            for zone in asked:
+                part = held_history.loc[held_history["zone"].eq(zone)] if held_history is not None and "zone" in held_history.columns and zone not in old_points else None
                 start = incremental_start(part if part is not None and not part.empty else None, "date", GAS_DEMAND_HISTORY_DAYS if zone == "Germany-Luxembourg" else FUND_HISTORY_DAYS, 3, today)
                 if start > end:
                     continue
@@ -10656,11 +10720,11 @@ def fundamentals_tasks(force: bool, today: date, keys: dict, zones: Sequence[str
             versions = {zone: held_versions.get(zone) for zone in FUND_WEATHER_VERSIONS} if held_item else {}
             versions.update({zone: FUND_WEATHER_VERSIONS[zone] for zone in fetched})
             renewed = [zone for zone in old_points if zone in fetched]
-            if renewed and held is not None and "zone" in held.columns:
+            if renewed and held_history is not None and "zone" in held_history.columns:
                 # The zone fetched again under its new points replaces what was kept under the old ones.
-                st.session_state["live_data"]["fund_weather_history"]["data"] = held.loc[~held["zone"].isin(renewed)].reset_index(drop=True)
+                st.session_state["live_data"]["fund_weather_history"]["data"] = held_history.loc[~held_history["zone"].isin(renewed)].reset_index(drop=True)
             merged = store_observations("fund_weather_history", "Past weather as the forecast models saw it", frame, {"zones": zones, "versions": versions},
-                                        ("date", "zone"), "date", GAS_DEMAND_HISTORY_DAYS + 30) if not frame.empty else held
+                                        ("date", "zone"), "date", GAS_DEMAND_HISTORY_DAYS + 30) if not frame.empty else held_history
             return f"{len(frame):,} new days, {0 if merged is None else len(merged):,} held" + (f" ({', '.join(renewed)} fetched again for new weather points)" if renewed else "") \
                 + (f". Failed: {'; '.join(failures)}" if failures else "")
         tasks.append(UpdateTask("Weather history for the outlook", fetch_weather_history, apply_weather_history, lane="open_meteo"))
@@ -14694,6 +14758,95 @@ def run_model_validation(current_trades: pd.DataFrame, current_curves: dict[str,
             raise AssertionError(f"Days to forecast again: {wrong}")
         return "A forecast made before its load forecast and weather were out is made again once they are, once only, and never for a day still missing them."
 
+    def check_slow_and_partial_sources() -> str:
+        """A provider that keeps a request open is given up on, and a source that brings only one zone says so and is asked again."""
+        class Answer:
+            headers = {"Content-Type": "text/plain"}
+            def __init__(self, seconds: float) -> None:
+                self.seconds = seconds
+            def __enter__(self): return self
+            def __exit__(self, *_): return False
+            def read(self, _limit: int) -> bytes:
+                released.wait(self.seconds)
+                return b"data"
+        released, calls, names = threading.Event(), [], ("_open_url", "REQUEST_LIMIT_SECONDS", "RETRY_WAIT_SECONDS")
+        saved = {name: globals()[name] for name in names}
+        def serve(*answers) -> None:
+            queue = list(answers)
+            calls.clear()
+            def fake(request, timeout):
+                calls.append(timeout)
+                answer = queue.pop(0)
+                if isinstance(answer, Exception):
+                    raise answer
+                return Answer(answer)
+            globals()["_open_url"] = fake
+        try:
+            globals().update({"REQUEST_LIMIT_SECONDS": 0.3, "RETRY_WAIT_SECONDS": 0.0})
+            serve(0.0)
+            if _http_get_bytes("https://example.org/a") != (b"data", "text/plain"):
+                raise AssertionError("A quick answer should come back as it was sent.")
+            serve(socket.timeout(), 0.0)
+            if _http_get_bytes("https://example.org/a")[0] != b"data" or len(calls) != 2:
+                raise AssertionError("A silent server should be asked once more.")
+            serve(30.0, 30.0)
+            began = monotonic()
+            try:
+                _http_get_bytes("https://example.org/a", {"securityToken": "secret-token"})
+            except SlowAnswerError as exc:
+                if monotonic() - began > 5.0 or len(calls) != 1 or "secret-token" in str(exc) or "example.org" in str(exc):
+                    raise AssertionError(f"An endless answer should be left once, without its address: {len(calls)} requests, {exc}") from exc
+            else:
+                raise AssertionError("An endless answer was waited for.")
+        finally:
+            released.set()
+            globals().update(saved)
+        today = date(2026, 12, 23)
+        held = pd.DataFrame({"zone": ["France", "Germany-Luxembourg"], "date": pd.to_datetime(["2026-12-10", "2026-12-19"])})
+        if weather_behind(held, ("France", "Germany-Luxembourg"), today) != ["France"] or weather_behind(None, ("France",), today) != ["France"]:
+            raise AssertionError("Only a zone whose weather stopped before the last update is behind.")
+        # The outlook's weather, planned beside everything else: only the days missing are asked for, and only for the zones due.
+        zones, asked = ("France", "Germany-Luxembourg"), []
+        names, original = ("live_data", "update_skipped"), globals()["fetch_zone_weather_span"]
+        session = {name: st.session_state[name] for name in names if name in st.session_state}
+        def planned(fetched_at: datetime) -> dict:
+            asked.clear()
+            st.session_state["live_data"] = {
+                "fund_weather_history": {"label": "", "data": held, "metadata": {"versions": dict(FUND_WEATHER_VERSIONS)}, "fetched_at": fetched_at.isoformat()},
+                "the_gas_consumption": {"label": "", "data": pd.DataFrame({"gas_day": pd.to_datetime(["2026-12-20"]), "value": [1.0]}), "metadata": {}, "fetched_at": "2026-12-01T00:00:00+00:00"}}
+            for task in fundamentals_tasks(True, today, {"entsoe": "", "gie": "", "open_meteo": ""}, zones):
+                if task.name == "Weather history for the outlook":
+                    task.fetch()
+            return {zone: start for zone, start in asked}
+        try:
+            globals()["fetch_zone_weather_span"] = lambda zone, start, end, **_: asked.append((zone, start)) or pd.DataFrame()
+            due, early = planned(datetime.now(timezone.utc) - timedelta(days=9)), planned(datetime.now(timezone.utc))
+        finally:
+            globals()["fetch_zone_weather_span"] = original
+            for name in names:
+                if name in session:
+                    st.session_state[name] = session[name]
+                else:
+                    st.session_state.pop(name, None)
+        if due != {"France": date(2026, 12, 7), "Germany-Luxembourg": date(2026, 12, 16)} or early != {"France": date(2026, 12, 7)}:
+            raise AssertionError(f"The outlook's weather should be asked for from three days before what is held, a zone left behind on its own: {due}, {early}")
+        results = [("Whole", True, "9 new days, 90 held"), ("Half", True, "5 new days, 90 held. Failed: France: timed out"), ("None", False, "All failed. Failed: x")]
+        if [came_partly(r) for r in results] != [False, True, False]:
+            raise AssertionError("A source that brought one zone of two should be reported as partial, not as updated or failed.")
+        before = os.environ.pop("GITHUB_ACTIONS", None)
+        try:
+            report = "Update finished\n  failed: A: 50% done\n  partly: Half: France: timed out"
+            quiet = github_notices(report)
+            os.environ["GITHUB_ACTIONS"] = "true"
+            shown = github_notices(report)
+        finally:
+            os.environ.pop("GITHUB_ACTIONS", None)
+            if before is not None:
+                os.environ["GITHUB_ACTIONS"] = before
+        if quiet or len(shown) != 2 or not all(line.startswith("::warning ") for line in shown) or "50%25" not in shown[0]:
+            raise AssertionError(f"GitHub's run page should warn of both sources, and only there: {quiet}, {shown}")
+        return "An endless answer is left at the time limit, a silent server is asked twice, and past weather is fetched only for the days missing, a country left behind first."
+
     def check_scorecard_before_periods() -> str:
         """A new desk forecasts the warm-up year first: its scorecard must be empty with its columns, not a frame the page can't
         read (a KeyError on 'DM p' on a fresh Streamlit Cloud deployment, 1 Dec 2026), and fill in once a period holds a week."""
@@ -16102,6 +16255,7 @@ def run_model_validation(current_trades: pd.DataFrame, current_curves: dict[str,
         ("Past forecasts built into the file; one forecast at a time", "Price forecast", check_forecast_seed),
         ("Data shared through GitHub: market data only, newer data kept", "Live API integration", check_shared_snapshot),
         ("Streamlit Cloud catches up when GitHub is late", "Live API integration", check_catch_up_rule),
+        ("Slow sources are left, partial ones flagged", "Live API integration", check_slow_and_partial_sources),
         ("Weather across a zone in one request", "Live API integration", check_zone_weather_fetch),
         ("P&L drivers add up", "Daily P&L", check_pnl_drivers),
         ("Crisis replay by hand", "Risk", check_crisis_replay),
@@ -19138,6 +19292,10 @@ def render_power_balance() -> None:
                                           format="%.0f", help="An outage scenario on top of the announced outages: added to nuclear output for every day ahead. Negative means less available."))
     result = fund_power(zone, shift) if shift else base
     _keep_outlook(base, zone)
+    held_weather = _live_dataset_frame("fund_weather_history")
+    if weather_reach(held_weather, zone) and weather_behind(held_weather, [zone], valuation_date):
+        st.warning(f"{zone}'s past weather stops at {weather_reach(held_weather, zone):%d %b %Y}, so this outlook learns from older weather. The weather ahead is up to date, "
+                   "and each update asks Open-Meteo for the missing days.", icon=":material/schedule:")
     outlook, tests, recent = result["outlook"], result["tests"], result["recent"]
     first = _first_ahead(outlook)
     day = pd.Timestamp(first["date"])
@@ -19741,7 +19899,7 @@ def page_live_data_integrations():
         results = st.session_state.get("update_results") or []
         skipped = st.session_state.get("update_skipped") or []
         if results or skipped:
-            table(pd.DataFrame([{"Source": n, "Result": "Updated" if good else "Failed", "Detail": d} for n, good, d in results]
+            table(pd.DataFrame([{"Source": n, "Result": "In part" if came_partly((n, good, d)) else "Updated" if good else "Failed", "Detail": d} for n, good, d in results]
                                + [{"Source": n, "Result": "Skipped", "Detail": f"Nothing new: {why}"} for n, why in skipped]))
             with st.expander("Update report, to check or share a live run"):
                 st.caption("Each source's outcome, how fresh each dataset is, and the library versions. It contains no keys. Copy it with the button at the top right of the box.")
@@ -20527,7 +20685,15 @@ def run_update_cli(force=True) -> str:
     skipped = st.session_state.get("update_skipped", [])
     lines = [f"Update finished in {perf_counter() - started:.0f} s: {len(results) - len(failed)} of {len(results)} sources and forecasts ok, {len(skipped)} skipped (nothing new)."]
     lines += [f"  failed: {name}: {detail}" for name, _, detail in failed]
+    lines += [f"  partly: {name}: {detail}" for name, _, detail in filter(came_partly, results)]
     return "\n".join(lines)
+
+
+def github_notices(report: str) -> list[str]:
+    """On GitHub, the sources that failed or came in only in part as warnings on the run's own page, so a run that succeeds doesn't hide them."""
+    if not os.getenv("GITHUB_ACTIONS"):
+        return []
+    return [f"::warning title=Merit data update::{line.strip().replace('%', '%25')}" for line in report.splitlines() if line.startswith(("  failed: ", "  partly: "))]
 
 
 def test_model_validation_suite() -> None:
@@ -20547,7 +20713,7 @@ if __name__ == "__main__":
     elif "--update" in sys.argv and "--snapshot" in sys.argv:
         # The scheduled GitHub job: restore the last shared snapshot, update it, and write the new one for the job to publish.
         report, failed = run_snapshot_cycle(Path.cwd() / SNAPSHOT_FILE, "all" if "--all" in sys.argv else True)
-        print(report)
+        print("\n".join([report, *github_notices(report)]))
         sys.exit(1 if failed else 0)
     elif "--update" in sys.argv:
         # Scheduled job on a server: python merit.py --update (fetch only what's new) or --update --all (ask every source again).
