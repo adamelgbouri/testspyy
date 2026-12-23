@@ -5690,6 +5690,15 @@ class DeskStore:
             conn.executemany(f"{verb} INTO curve_snapshots VALUES (?,?,?,?,?)", payload)
             return conn.total_changes - before
 
+    def held_marks(self, product: str, source: str, since: date) -> dict:
+        """{day: {delivery month: price}} saved for a product from one source."""
+        held: dict = {}
+        with self._connect() as conn:
+            for day, month, price in conn.execute("SELECT snapshot_date, delivery_month, price FROM curve_snapshots WHERE product=? AND source=? AND snapshot_date>=?",
+                                                  (product, source, since.isoformat())):
+                held.setdefault(date.fromisoformat(str(day)[:10]), {})[date.fromisoformat(str(month)[:10])] = float(price)
+        return held
+
     def remove_demo_marks(self, product: str) -> None:
         """Real marks replace a product's demo history, so demo prices never become a day's P&L or risk."""
         with self._connect() as conn:
@@ -8639,6 +8648,7 @@ def fetch_tradingview_curve(product: str, today: date, n_bars: int, username: st
 
     A gas contract is used only before its delivery month starts; a power or carbon contract until that month
     ends. A day where fewer than half the contracts have a price, such as a holiday, is left out.
+    The column "carried" marks a price that repeats an earlier close because TradingView returned none for that day.
     """
     spec = TRADINGVIEW_CURVES[product]
     if _client is None:
@@ -8701,6 +8711,7 @@ def fetch_tradingview_curve(product: str, today: date, n_bars: int, username: st
     table = pd.DataFrame(closes).sort_index()
     table.index = pd.to_datetime(table.index)
     ends = {m: pd.Timestamp(_add_months(m, 1) if in_delivery else m) for m in table.columns}
+    quoted = table.notna()
     for month in table.columns:   # carry a quiet contract's last close, only while it was listed
         listed = table[month].first_valid_index()
         filled = table[month].ffill(limit=TRADINGVIEW_CARRY_DAYS)
@@ -8708,6 +8719,7 @@ def fetch_tradingview_curve(product: str, today: date, n_bars: int, username: st
     live = table.notna().sum(axis=1)
     listed_then = pd.Series([sum(1 for m in table.columns if ends[m] > d) for d in table.index], index=table.index)
     table = table.loc[live >= 0.5 * listed_then.clip(lower=1)]
+    carried = table.notna() & ~quoted.loc[table.index]
     if spec.get("listing") == "eua":
         # Fill the months between expiries in a straight line, flat before the first one listed that day.
         months = pd.date_range(min(table.columns), max(table.columns), freq="MS")
@@ -8715,18 +8727,46 @@ def fetch_tradingview_curve(product: str, today: date, n_bars: int, username: st
         wide.columns = pd.to_datetime(wide.columns)
         wide = wide.reindex(columns=months)
         position = np.array([m.year * 12 + m.month for m in months], float)
-        filled = []
+        repeats = carried.set_axis(pd.to_datetime(carried.columns), axis=1).reindex(columns=months, fill_value=False)
+        filled, leaning = [], []
         for day, row in wide.iterrows():
             known = row.notna().to_numpy()
             current = (day.year * 12 + day.month)
             values = np.interp(position, position[known], row.to_numpy(float)[known]) if known.any() else np.full(len(months), np.nan)
             values[position < current] = np.nan   # no month already over
             filled.append(values)
+            # A month between two expiries leans on a carried price when either of them is one.
+            leaning.append(np.interp(position, position[known], repeats.loc[day].to_numpy(float)[known]) > 0 if known.any() else np.zeros(len(months), bool))
         table = pd.DataFrame(filled, index=wide.index, columns=[m.date() for m in months])
+        carried = pd.DataFrame(leaning, index=wide.index, columns=table.columns)
     rows = table.stack().dropna().rename("price").reset_index()   # pandas 3 keeps empty cells when stacking
     rows.columns = ["curve_date", "contract", "price"]
     return pd.DataFrame({"product": product, "contract": [pd.Timestamp(m).date() for m in rows["contract"]],
-                         "curve_date": [pd.Timestamp(d).date() for d in rows["curve_date"]], "price": rows["price"].to_numpy(float)})
+                         "curve_date": [pd.Timestamp(d).date() for d in rows["curve_date"]], "price": rows["price"].to_numpy(float),
+                         "carried": [bool(carried.at[d, m]) for d, m in zip(rows["curve_date"], rows["contract"])]})
+
+
+def keep_held_prices(parsed: Sequence[dict], raw: pd.DataFrame, held: dict) -> int:
+    """Put back the prices TradingView returned before and no longer does; how many. held is {day: {month: price}} as saved.
+
+    TradingView sometimes drops a day's bar for a while (on 23 December 2026, the day before's for the near TTF and German months).
+    The price carried from the day before must not replace the real one saved then. A saved price equal to the day before's was
+    carried itself, so it follows that day when that day is revised."""
+    dropped = {(day, month) for day, month, carried in zip(raw["curve_date"], raw["contract"], raw["carried"]) if carried} if "carried" in raw.columns else set()
+    kept = 0
+    for item in parsed:
+        saved = held.get(item["day"])
+        if not saved:
+            continue
+        before = held.get(max((day for day in held if day < item["day"]), default=None), {})
+        months = [_to_date(month) for month in item["curve"]["delivery_month"]]
+        prices = [float(price) for price in item["curve"]["price"]]
+        for at, month in enumerate(months):
+            price = saved.get(month)
+            if (item["day"], month) in dropped and price is not None and (month not in before or abs(price - before[month]) > 1e-9) and abs(price - prices[at]) > 1e-9:
+                prices[at], kept = price, kept + 1
+        item["curve"] = item["curve"].assign(price=prices)
+    return kept
 
 
 TRADINGVIEW_FRONT_HISTORY_BARS = 1050  # about four years of front-month TTF, for the price forecast and its test
@@ -10529,7 +10569,9 @@ def apply_tradingview_curve(product: str, raw: pd.DataFrame, near_only: bool = F
     latest = {p: (curve_mark_date(metadata.get(p)), custom[p]) for p in custom if curve_mark_date(metadata.get(p))}
     parsed = parse_curve_table(raw, "tradingview", today, shapes, latest, today)
     source = f"TradingView, {TRADINGVIEW_CURVES[product]['name']}, delayed"
+    kept = 0
     if store is not None:
+        kept = keep_held_prices(parsed, raw, store.held_marks(product, source, parsed[0]["day"] - timedelta(days=14)))
         for item in parsed:
             store.save_snapshot(item["day"], item["curve"], source, replace=True)
     newest = parsed[-1]
@@ -10555,11 +10597,12 @@ def apply_tradingview_curve(product: str, raw: pd.DataFrame, near_only: bool = F
         commit_custom_curve(product, curve, {"source_label": source, "source_type": "TradingView", "full_fetch_day": full_day,
                                              "imported_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds")}, curve_date=newest["day"])
     bump("snapshots")
-    _stored_live_item("tradingview_curves", "TradingView forward curves", raw.loc[raw["curve_date"].eq(newest["day"])], {"product": product, "days": len(parsed)})
+    _stored_live_item("tradingview_curves", "TradingView forward curves", raw.loc[raw["curve_date"].eq(newest["day"])].drop(columns="carried", errors="ignore"), {"product": product, "days": len(parsed)})
     front = curve.iloc[0]
     return (f"{len(newest['curve'])} near months refreshed, {len(curve)} held" if near_only else f"{len(curve)} months") + \
         f" dated {newest['day']:%d %b}, front {pd.Timestamp(front['delivery_month']):%b %y} at {front['price']:.2f}" + (f", plus {len(parsed) - 1} earlier days" if len(parsed) > 1 and not near_only else "") + \
-        (f". TradingView didn't return {missing} months; the next update asks for the whole curve again" if missing else "")
+        (f". TradingView didn't return {missing} months; the next update asks for the whole curve again" if missing else "") + \
+        (f". Kept {kept} saved prices it no longer returned" if kept else "")
 
 
 def saved_reads() -> pd.DataFrame:
@@ -12682,6 +12725,33 @@ def snapshot_published_at(store: Optional[DeskStore]) -> Optional[datetime]:
     return datetime.fromtimestamp(stamp, timezone.utc) if stamp > 0 else None
 
 
+# TradingView dropped these closes of 22 December 2026 for a while on the 23rd, and the update of 18:36 UTC published the day
+# before's in their place: {product: {delivery month: (the close, what replaced it)}}.
+LOST_PRICES_DAY = "2026-12-22"
+LOST_PRICES = {
+    "TTF Natural Gas": {"2027-01-01": (70.093, 68.42), "2027-02-01": (70.003, 68.332), "2027-03-01": (68.611, 66.929), "2027-04-01": (61.498, 60.667)},
+    "German Power Base": {"2026-12-01": (218.76, 219.02), "2027-01-01": (186.09, 183.05), "2027-02-01": (182.5, 178.47), "2027-03-01": (140.18, 137.47)},
+}
+
+
+def restore_lost_prices(store: DeskStore) -> int:
+    """Put the lost closes back in the shared desk, only where the wrong ones still stand; how many."""
+    restored = 0
+    curves, metadata = store.load_custom_curves()
+    for product, months in LOST_PRICES.items():
+        with store._connect() as conn:
+            for month, (right, wrong) in months.items():
+                restored += conn.execute("UPDATE curve_snapshots SET price=? WHERE snapshot_date=? AND product=? AND delivery_month=? AND source LIKE 'TradingView%' AND ABS(price-?)<0.0005",
+                                         (right, LOST_PRICES_DAY, product, month, wrong)).rowcount
+        if product in curves and str(metadata.get(product, {}).get("curve_date")) == LOST_PRICES_DAY:
+            curve = curves[product].copy()
+            fixed = [months.get(_to_date(month).isoformat(), (price, price)) for month, price in zip(curve["delivery_month"], curve["price"])]
+            prices = [right if abs(price - wrong) < 0.0005 else price for price, (right, wrong) in zip(curve["price"], fixed)]
+            if prices != list(curve["price"]):
+                store.save_custom_curve(product, curve.assign(price=prices), metadata[product])
+    return restored
+
+
 def run_snapshot_cycle(out_path, force=True) -> tuple[str, bool]:
     """The GitHub job: restore the last snapshot into a fresh desk, update it, and write the new one to publish. Also says whether the
     run should count as failed: for what needs someone's attention (serious_failures), not for a provider that was slow today."""
@@ -12693,6 +12763,9 @@ def run_snapshot_cycle(out_path, force=True) -> tuple[str, bool]:
             lines.append(note or "No snapshot published yet: this first run fetches the whole history, so it takes longer.")
         except Exception as exc:
             lines.append(f"  serious: Couldn't read the last snapshot ({type(exc).__name__}: {exc}), so the update started from scratch.")
+    restored = restore_lost_prices(store)
+    if restored:
+        lines.append(f"{restored} futures prices of {_to_date(LOST_PRICES_DAY):%d %b %Y} restored.")
     report = run_update_cli(force)
     lines.append(report)
     lines.append(export_snapshot(store.path, out_path))
@@ -15548,6 +15621,52 @@ def run_model_validation(current_trades: pd.DataFrame, current_curves: dict[str,
                 raise
         return "Symbols are NYMEX TTFZ2026, TTFF2027 and on. Your screenshot's closes come through as today's marks, a day with no trade keeps the last close, expired months drop out, a dropped request is asked again, and an outage stops after three tries."
 
+    def check_dropped_prices() -> str:
+        """A price TradingView returned once and then drops stays as saved; carried prices still follow the day they repeat."""
+        today, product, source = date(2026, 12, 23), "TTF Natural Gas", "TradingView, test"
+        days = [date(2026, 12, 18), date(2026, 12, 21), date(2026, 12, 22)]
+        months = [date(2027, month, 1) for month in (1, 2, 3, 4)]
+        def answer(quotes: dict):
+            class Client:
+                def get_hist(self, symbol, exchange, interval, n_bars):
+                    month = date(int(symbol[4:]), TRADINGVIEW_MONTH_CODES.index(symbol[3]) + 1, 1)
+                    if month not in months:
+                        return None
+                    closes = {day: quotes.get((day, month), 70.0 + days.index(day) + month.month) for day in days}
+                    closes = {day: price for day, price in closes.items() if price is not None}
+                    return pd.DataFrame({"close": list(closes.values())}, index=pd.to_datetime(list(closes)))
+            return fetch_tradingview_curve(product, today, 7, _client=Client())
+        def update(store, quotes: dict) -> tuple[dict, int]:
+            raw = answer(quotes)
+            parsed = parse_curve_table(raw, "tradingview", today, {}, {}, today)
+            kept = keep_held_prices(parsed, raw, store.held_marks(product, source, days[0] - timedelta(days=14)))
+            for item in parsed:
+                store.save_snapshot(item["day"], item["curve"], source)
+            return store.held_marks(product, source, days[0]), kept
+        last, before, near, quiet = days[-1], days[-2], months[0], months[-1]
+        with tempfile.TemporaryDirectory() as folder:
+            store = DeskStore(Path(folder) / "marks.db")
+            first, none = update(store, {(last, quiet): None})
+            if none or first[last][near] != 73.0 or first[last][quiet] != first[before][quiet]:
+                raise AssertionError(f"The first fetch saves what TradingView returns and carries the quiet contract: {first[last]}")
+            second, kept = update(store, {(last, near): None, (last, quiet): None, (before, quiet): 80.0})
+            if kept != 1 or second[last][near] != 73.0:
+                raise AssertionError(f"A price TradingView drops must stay as saved, not fall back to the day before's: {second[last][near]}")
+            if second[last][quiet] != 80.0:
+                raise AssertionError("A carried price must follow the day it repeats when that day is revised.")
+            third, kept = update(store, {(last, near): 74.5, (last, quiet): 81.0})
+            if kept or third[last][near] != 74.5 or third[last][quiet] != 81.0:
+                raise AssertionError("A price TradingView returns again replaces the saved one.")
+            # The closes lost on 23 December come back where the wrong ones stand, once, and nothing else changes.
+            wrong = pd.DataFrame({"delivery_month": [date(2027, 1, 1), date(2027, 2, 1), date(2027, 5, 1)], "product": product, "price": [68.42, 71.0, 58.245], "currency": CURVE_PRODUCTS[product]["currency"], "unit": CURVE_PRODUCTS[product]["unit"]})
+            store.save_snapshot(last, wrong, source)
+            store.save_custom_curve(product, wrong, {"source_type": "TradingView", "curve_date": last.isoformat()})
+            counts = (restore_lost_prices(store), restore_lost_prices(store))
+            marks, curve = store.held_marks(product, source, last)[last], store.load_custom_curves()[0][product]
+            if counts != (1, 0) or [marks[m] for m in wrong["delivery_month"]] != [70.093, 71.0, 58.245] or list(curve["price"]) != [70.093, 71.0, 58.245]:
+                raise AssertionError(f"Only the lost closes should be restored: {counts}, {marks}")
+        return "A price TradingView drops for a while stays as saved, a carried one follows the day it repeats, and a returned one is taken again."
+
     def check_demand_weights() -> str:
         archive = pd.DataFrame({"date": ["2026-01-01"] * 3, "location": ["Berlin / German power proxy", "Paris / French power proxy", "London / NBP proxy"], "hdd": [20.0, 10.0, 99.0]})
         assert_close(float(archive_hdd(archive).iloc[0]), (78.0 * 20.0 + 31.0 * 10.0) / 109.0)
@@ -16267,6 +16386,7 @@ def run_model_validation(current_trades: pd.DataFrame, current_curves: dict[str,
         ("Demand weights for heating", "Market Read", check_demand_weights),
         ("TradingView curve through tvdatafeed", "Live API integration", check_tradingview_curve),
         ("Power, NBP and EUA from TradingView", "Live API integration", check_tradingview_products),
+        ("A price TradingView drops stays as saved", "Live API integration", check_dropped_prices),
         ("Downloads refuse unsafe addresses and content", "Security", check_safe_downloads),
         ("Backups and near-month refresh", "Data handling", check_backups_and_kept_forecasts),
         ("Gas storage valuation", "Asset valuation", check_storage_valuation),
