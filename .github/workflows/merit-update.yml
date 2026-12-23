@@ -4,9 +4,14 @@
 name: Merit data update
 
 on:
+  # GitHub's timer runs on UTC all year and is best effort: in December 2026 it started these runs 4 to 22 hours late.
+  # When the time matters, start the update by hand (workflow_dispatch below), which begins at once.
   schedule:
     - cron: "37 6 * * *"     # 07:37 Paris in winter, 08:37 in summer: after the morning publications
+    - cron: "50 8 * * *"     # 10:50 Paris in summer: the load forecast is out, the day-ahead auction closes at 12:00
+    - cron: "50 9 * * *"     # 10:50 Paris in winter: the same
     - cron: "52 12 * * *"    # 13:52 Paris in winter, 14:52 in summer: after the day-ahead auction
+    - cron: "52 18 * * *"    # 19:52 Paris in winter, 20:52 in summer: after gas storage and its revision, and tomorrow's wind and solar forecast
   workflow_dispatch:         # Actions > Merit data update > Run workflow, to update now
 
 permissions:
