@@ -7793,10 +7793,27 @@ def fetch_ecb_rates(codes: Sequence[str] = ("GBP", "USD"), _http_fn=None) -> dic
     return out
 
 
-def fetch_weather_archive(location_names: Sequence[str], years: int = 10, _json_get_fn=None) -> tuple[pd.DataFrame, pd.DataFrame, list[str]]:
-    """Daily temperatures from Open-Meteo's archive, with calendar-day normals made from them."""
+WEATHER_ARCHIVE_LAG_DAYS = 7     # the archive's last days are still being revised
+
+
+def weather_history_gaps(archive: Optional[pd.DataFrame], normals: Optional[pd.DataFrame], names: Sequence[str]) -> tuple[list[str], Optional[date]]:
+    """The cities whose 10-year weather is missing or stops earlier than the others', and the last day the others reach."""
+    if archive is None or not {"date", "location"} <= set(archive.columns):
+        return list(names), None
+    last = pd.to_datetime(archive["date"], errors="coerce").groupby(archive["location"]).max().dropna()
+    last = last.loc[last.index.isin(names)]
+    if last.empty:
+        return list(names), None
+    reach = last.max()
+    normal_for = set(normals["location"]) if normals is not None and "location" in normals.columns else set()
+    # A day or two apart is only a late value in the archive, not a city left behind.
+    return [name for name in names if name not in last.index or name not in normal_for or last[name] < reach - pd.Timedelta(days=3)], reach.date()
+
+
+def fetch_weather_archive(location_names: Sequence[str], years: int = 10, _json_get_fn=None, until: Optional[date] = None) -> tuple[pd.DataFrame, pd.DataFrame, list[str]]:
+    """Daily temperatures from Open-Meteo's archive, with calendar-day normals made from them. until ends them on a chosen day."""
     request_json = _json_get_fn or _json_get
-    end = date.today() - timedelta(days=7)
+    end = until or date.today() - timedelta(days=WEATHER_ARCHIVE_LAG_DAYS)
     start = date(end.year - int(years), end.month, 1)
 
     def fetch_one(name: str) -> tuple[pd.DataFrame, pd.DataFrame]:
@@ -10119,15 +10136,30 @@ def plan_update(force=True, today: Optional[date] = None) -> list[UpdateTask]:
             st.session_state["weather_fetch_failures"] = failures
             return f"{daily['location'].nunique()} of {len(WEATHER_LOCATIONS)} locations"
         tasks.append(UpdateTask("Weather forecast", fetch_weather, apply_weather, lane="open_meteo"))
-    if _needs_update("weather_normals", "normals", False) or _needs_update("weather_archive", "normals", False):
+    # Ten years of weather are renewed once a month. A city that failed is asked for again at the next update, on its own and up to
+    # the day the others reach: with later days than theirs, it would stand for all of Europe on those days in the winter outlook.
+    behind_cities, weather_until = weather_history_gaps(_held_frame("weather_archive"), _held_frame("weather_normals"), list(WEATHER_LOCATIONS))
+    renew_weather = (weather_until is None or weather_until < today - timedelta(days=WEATHER_ARCHIVE_LAG_DAYS + int(STALE_HOURS["normals"] // 24))
+                     or _needs_update("weather_normals", "normals", False) or _needs_update("weather_archive", "normals", False))
+    if renew_weather or (behind_cities and _needs_update("weather_archive", "weather", force)):
+        cities = list(WEATHER_LOCATIONS) if renew_weather else behind_cities
+        weather_end = None if renew_weather else weather_until
         def apply_archive(outcome: tuple) -> str:
             archive, normals, failures = outcome
             if normals.empty:
-                raise RuntimeError(f"All {len(failures) or len(WEATHER_LOCATIONS)} locations failed.")
+                raise RuntimeError("; ".join(failures) or f"All {len(cities)} locations failed.")
+            came = set(normals["location"])
+            def with_held(key: str, new: pd.DataFrame) -> pd.DataFrame:
+                """The cities that came, and what was held for the others."""
+                held_cities = _held_frame(key)
+                if held_cities is None or "location" not in held_cities.columns:
+                    return new
+                return pd.concat([held_cities.loc[~held_cities["location"].isin(came)], new], ignore_index=True)
+            normals, archive = with_held("weather_normals", normals), with_held("weather_archive", archive)
             _stored_live_item("weather_normals", "Open-Meteo temperature normals", normals, {"years": 10})
             _stored_live_item("weather_archive", "Open-Meteo daily temperature history", archive, {"years": 10})
-            return f"{normals['location'].nunique()} of {len(WEATHER_LOCATIONS)} locations"
-        tasks.append(UpdateTask("Weather history", lambda: fetch_weather_archive(list(WEATHER_LOCATIONS)), apply_archive, lane="open_meteo"))
+            return f"{normals['location'].nunique()} of {len(WEATHER_LOCATIONS)} locations" + (f". Failed: {'; '.join(failures)}" if failures else "")
+        tasks.append(UpdateTask("Weather history", lambda: fetch_weather_archive(cities, until=weather_end), apply_archive, lane="open_meteo"))
     grid_zones = [z for z in price_zones if z in ZONE_WEATHER_POINTS]
     if grid_zones and _needs_update("epf_weather", "weather", force):
         held_weather = _held_frame("epf_weather")
@@ -14156,8 +14188,8 @@ def run_model_validation(current_trades: pd.DataFrame, current_curves: dict[str,
                 "entsoe_price|France": {"data": pd.DataFrame({"timestamp": [stamp - pd.Timedelta(days=PRICE_HISTORY_DAYS - 5), stamp], "value": [1.0, 1.0], "series": ["P", "P"]}), "fetched_at": now, "metadata": {}},
                 "entsoe_price|Spain": {"data": pd.DataFrame({"timestamp": [stamp], "value": [1.0], "series": ["P"]}), "fetched_at": "2026-11-01T00:00:00+00:00", "metadata": {}},
                 "gie_agsi_history": {"data": pd.DataFrame({"gasDayStart": ["2026-11-03"], "full": [80.0]}), "fetched_at": now, "metadata": {}},
-                "weather_normals": {"data": pd.DataFrame({"x": [1]}), "fetched_at": now, "metadata": {}},
-                "weather_archive": {"data": pd.DataFrame({"x": [1]}), "fetched_at": now, "metadata": {}},
+                "weather_normals": {"data": pd.DataFrame({"location": list(WEATHER_LOCATIONS)}), "fetched_at": now, "metadata": {}},
+                "weather_archive": {"data": pd.DataFrame({"location": list(WEATHER_LOCATIONS), "date": "2026-10-28"}), "fetched_at": now, "metadata": {}},
             }
             forced = {t.name for t in plan_update(force=True, today=today)}
             if "Day-ahead price, France" in forced or "EU gas storage" in forced:
@@ -14920,6 +14952,90 @@ def run_model_validation(current_trades: pd.DataFrame, current_curves: dict[str,
         if quiet or len(shown) != 2 or not all(line.startswith("::warning ") for line in shown) or "50%25" not in shown[0]:
             raise AssertionError(f"GitHub's run page should warn of both sources, and only there: {quiet}, {shown}")
         return "An endless answer is left at the time limit, a silent server is asked twice, and past weather is fetched only for the days missing, a country left behind first."
+
+    def check_missing_weather_cities() -> str:
+        """A city missing from the 10-year weather is asked for at the next update, alone and up to the others' last day."""
+        today, names = date(2026, 12, 23), list(WEATHER_LOCATIONS)
+        berlin, brussels = "Berlin / German power proxy", "Brussels / Belgian power proxy"
+        four = [name for name in names if name not in (berlin, brussels)]
+        def days(cities: Sequence[str], last: str, value: float = 5.0) -> pd.DataFrame:
+            return pd.DataFrame([{"date": day, "temperature": value, "location": city, "hdd": 18.0 - value} for city in cities for day in ("2026-11-01", last)])
+        def usual(cities: Sequence[str], value: float = 5.0) -> pd.DataFrame:
+            return pd.DataFrame({"month_day": "11-01", "normal_temperature_c": value, "normal_hdd": 18.0 - value, "normal_cdd": 0.0, "location": list(cities)})
+        if weather_history_gaps(days(four, "2026-11-30"), usual(four), names) != ([berlin, brussels], date(2026, 11, 30)):
+            raise AssertionError("The cities never received should be named, with the day the others reach.")
+        uneven = pd.concat([days(names[1:], "2026-11-30"), days(names[:1], "2026-10-31")])
+        if weather_history_gaps(uneven, usual(names), names)[0] != names[:1] or weather_history_gaps(days(names, "2026-11-30"), usual(names), names)[0]:
+            raise AssertionError("A city that stops a month before the others is behind; none is when all reach the same day.")
+        if weather_history_gaps(None, None, names) != (names, None):
+            raise AssertionError("With nothing held, every city is missing.")
+        asked, kept = [], ("live_data", "update_skipped")
+        session = {name: st.session_state[name] for name in kept if name in st.session_state}
+        swapped = {name: globals()[name] for name in ("fetch_weather_archive", "_stored_live_item")}
+        def store(key: str, _label: str, data: pd.DataFrame, _metadata: Optional[dict] = None) -> None:
+            st.session_state["live_data"][key] = {"data": data, "metadata": {}, "fetched_at": datetime.now(timezone.utc).isoformat()}
+        def hold(cities: Sequence[str], hours: float, last: str = "2026-11-30") -> None:
+            stamp = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat()
+            st.session_state["live_data"] = {"weather_archive": {"data": days(cities, last), "metadata": {}, "fetched_at": stamp},
+                                             "weather_normals": {"data": usual(cities), "metadata": {}, "fetched_at": stamp}}
+        def update(force, answers: Sequence[str] = ()) -> Optional[str]:
+            """Plan an update and run the weather history alone, with only these cities answering."""
+            asked.clear()
+            def fetch(cities: Sequence[str], until: Optional[date] = None) -> tuple[pd.DataFrame, pd.DataFrame, list[str]]:
+                asked.append((list(cities), until))
+                came = [city for city in cities if city in answers]
+                last = (until or today - timedelta(days=7)).isoformat()
+                return (days(came, last, 9.0) if came else pd.DataFrame(), usual(came, 9.0) if came else pd.DataFrame(), [f"{city}: timed out" for city in cities if city not in came])
+            globals()["fetch_weather_archive"] = fetch
+            task = next((t for t in plan_update(force=force, today=today) if t.name == "Weather history"), None)
+            return None if task is None else task.apply(task.fetch())
+        def reach() -> dict:
+            frame = st.session_state["live_data"]["weather_archive"]["data"]
+            return pd.to_datetime(frame["date"]).groupby(frame["location"]).max().dt.date.to_dict()
+        try:
+            globals()["_stored_live_item"] = store
+            hold(four, 1.0)
+            if update(False) is not None:
+                raise AssertionError("Opening the app again within three hours should not ask for a failed city again.")
+            hold(four, 16 * 24.0)
+            first = update(False, [berlin])
+            if asked != [([berlin, brussels], date(2026, 11, 30))] or not came_partly(("Weather history", True, first)) or brussels not in first:
+                raise AssertionError(f"Only the two missing cities should be asked for, and the one that failed named: {asked}, {first}")
+            normals = st.session_state["live_data"]["weather_normals"]["data"]
+            if set(reach()) != set(four + [berlin]) or set(reach().values()) != {date(2026, 11, 30)} or len(normals) != 5 or normals.loc[normals["location"].isin(four), "normal_temperature_c"].ne(5.0).any():
+                raise AssertionError("The city that came should join the four held, which stay as they were.")
+            second = update(True, [brussels])
+            if asked != [([brussels], date(2026, 11, 30))] or second != "6 of 6 locations" or len(reach()) != 6:
+                raise AssertionError(f"The next update should ask for the last city alone: {asked}, {second}")
+            if update(True) is not None:
+                raise AssertionError("With every city held and recent, nothing should be asked for.")
+            hold(four, 16 * 24.0)
+            try:
+                update(True)
+            except RuntimeError as exc:
+                if berlin not in str(exc) or len(reach()) != 4:
+                    raise AssertionError("When no city answers, the update should say which failed and keep the four held.") from exc
+            else:
+                raise AssertionError("An update that brought no city was reported as done.")
+            hold(names, 31 * 24.0, "2026-11-15")
+            update(False, names[1:])
+            if asked != [(names, None)] or reach()[names[0]] != date(2026, 11, 15) or reach()[names[1]] != date(2026, 12, 16):
+                raise AssertionError("The monthly renewal should ask for every city and keep what was held for one that failed.")
+            update(True, names)
+            if asked != [(names[:1], date(2026, 12, 16))]:
+                raise AssertionError(f"A city left out of the renewal should be asked for up to the others' last day: {asked}")
+            hold(names, 24.0, "2026-11-10")
+            update(True, names)
+            if asked != [(names, None)]:
+                raise AssertionError("Weather that ends over a month ago should be renewed, whenever it was last fetched.")
+        finally:
+            globals().update(swapped)
+            for name in kept:
+                if name in session:
+                    st.session_state[name] = session[name]
+                else:
+                    st.session_state.pop(name, None)
+        return "A city missing from the 10-year weather is asked for at the next update, alone and over the same days as the others; what is held stays, and one that still fails is named."
 
     def check_run_outcome() -> str:
         """A GitHub run counts as failed for what needs attention, not for a provider that was slow."""
@@ -16411,6 +16527,7 @@ def run_model_validation(current_trades: pd.DataFrame, current_curves: dict[str,
         ("Data shared through GitHub: market data only, newer data kept", "Live API integration", check_shared_snapshot),
         ("Streamlit Cloud catches up when GitHub is late", "Live API integration", check_catch_up_rule),
         ("Slow sources are left, partial ones flagged", "Live API integration", check_slow_and_partial_sources),
+        ("Weather history: missing cities asked again", "Market data updates", check_missing_weather_cities),
         ("A GitHub run fails only for what needs attention", "Live API integration", check_run_outcome),
         ("Weather across a zone in one request", "Live API integration", check_zone_weather_fetch),
         ("P&L drivers add up", "Daily P&L", check_pnl_drivers),
